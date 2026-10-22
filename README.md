@@ -1,0 +1,96 @@
+# AutoCar III 자율주행
+
+한백전자 **AIoT AutoCar III** (매뉴얼 v1.1.1 『AutoCar3로 배우는 온디바이스 AI 프로그래밍』)에
+기본으로 달린 카메라와 센서를 모두 써서 트랙을 자율주행하는 코드입니다.
+매뉴얼의 `pop` 라이브러리(`Pilot.AutoCar`, `Camera`, `LiDAR.Rplidar`, `AI`)를 그대로 사용합니다.
+
+| 센서 | 매뉴얼 | 이 코드에서의 역할 |
+|---|---|---|
+| 카메라 (300×300) | 8장 차선 검출, 10장 트랙 주행 | 차선 인식 → PID 조향. `Track_Model.h5`가 있으면 학습 모델 사용 |
+| 전방 초음파 | 3장 `getUltrasonic()` | 전방 거리 (LiDAR와 칼만 필터로 융합) |
+| 후방 초음파 | 4장 CAN 0x130 | 후진 회피 전에 뒤쪽이 비었는지 확인 |
+| LiDAR (옵션) | 7장 회피 주행, 12장 센서 퓨전 | 주행 통로 거리 + 좌/우 여유 공간 → 회피 방향 결정 |
+| 9축 센서 | 5장, 6장 자세 제어 | 차선을 잠깐 잃었을 때 yaw로 방향 유지 |
+| CdS 조도 센서 | 3장 `getLight()` | 어두우면 전조등 켜기 |
+| 배터리 | 3장 `getBattery()` | 전압이 낮으면 정지 |
+| YOLO (옵션) | 11장 객체 탐지 | 보행자·신호등·정지/횡단보도/속도 표지판 대응 |
+
+## 파일
+
+```
+autodrive.py    메인 프로그램 (판단 상태 머신)
+config.py       모든 튜닝 값
+lane.py         차선 검출 (OpenCV) / 트랙 모델 (Track_Follow_TF)
+obstacle.py     LiDAR 스캔 분석(스레드) + 초음파 융합 칼만 필터
+signs.py        YOLO 탐지 결과 → 교통 규칙
+controller.py   조향 PID, 속도 결정, yaw 방향 유지
+hardware.py     실제 차량(pop) / PC 시뮬레이터
+calibrate.py    주행 전 점검·보정 도구
+```
+
+## 주행 판단 순서
+
+1. **배터리 부족** → 정지
+2. **전방 장애물이 `STOP_DIST`(25cm) 이내** → 정지·부저.
+   2초가 지나도 비키지 않고 LiDAR가 있으면: 후방 초음파로 뒤가 빈 것을 확인하고 후진 →
+   `PASS` 상태에서 차선 안 빈 쪽으로 치우쳐 통과 → 장애물을 지나면 차선 중앙으로 복귀.
+   LiDAR가 없으면 장애물이 치워질 때까지 기다립니다.
+3. **사람·빨간불·정지 표지판** (YOLO 모델이 있을 때) → 정지. 정지 표지판은 3초 후 출발,
+   횡단보도는 2초 정지, `sign30`/`sign50`은 속도 상한
+4. **차선 주행** → PID 조향, 곡선·장애물 거리·표지판에 따라 감속.
+   차선을 잃으면 yaw로 방향을 유지하며 저속, 2초 넘게 못 찾으면 정지(다시 보이면 자동 재출발)
+
+## AutoCar에서 실행하기
+
+이 폴더를 AutoCar(Jetson)에 복사한 뒤 터미널에서:
+
+```bash
+python3 calibrate.py
+```
+
+`calib_mask.jpg`에 차선만 하얗게 보이는지 확인하고, 아니면 `config.py`의
+`LINE_COLOR`(`white`/`black`/`edge`), `WHITE_V_MIN`, `ROI_TOP/BOTTOM`을 조정합니다.
+한 줄짜리 트랙이면 `LANE_MODE = 'center_line'`로 바꿉니다.
+
+```bash
+python3 calibrate.py --drive
+```
+
+앞뒤 1m 이상 빈 공간에서 실행합니다. 화면에 나온 `YAW_STEER_SIGN`, `STEER_TRIM`을 `config.py`에 적어 넣습니다.
+
+```bash
+python3 autodrive.py --dry-run --show
+```
+
+바퀴를 띄운 채로 조향만 확인합니다 (모터 정지). 손으로 차를 트랙 위에서 움직여 보며 조향 방향을 확인하세요.
+
+```bash
+python3 autodrive.py --show
+```
+
+실제 주행입니다. `Ctrl+C`(또는 영상 창에서 ESC)로 정지합니다. 처음에는 `--speed 30`처럼 느리게 시작하세요.
+
+주요 옵션: `--no-lidar`, `--no-yolo`, `--no-model`, `--line-color`, `--lane-mode`, `--record run.avi`
+
+- `Track_Model.h5`(매뉴얼 10장에서 학습)가 같은 폴더에 있으면 OpenCV 대신 자동으로 사용합니다.
+- `tensorrt_demos/yolo/yolov4-tiny-custom.trt`(매뉴얼 11장)가 있으면 표지판 인식이 켜집니다.
+  클래스 순서는 매뉴얼의 `obj.names`(person, deer, lightstop, … signstop)와 같아야 합니다.
+
+## PC에서 시뮬레이션
+
+`pop` 없이 판단 로직을 시험할 수 있습니다 (OpenCV와 numpy 필요).
+
+```bash
+python autodrive.py --sim --duration 30 --obstacle 4 --show
+```
+
+`--obstacle 4`는 4m 지점 차선 위에 장애물을 놓습니다. 끝나면 주행거리·최대 차선 이탈·충돌 여부가 출력됩니다.
+시뮬레이터는 판단 로직 점검용의 단순한 모델이라, 실제 차량에서는 반드시 `config.py` 값을 다시 맞춰야 합니다.
+
+## 실차에서 꼭 확인할 것
+
+- **LiDAR 각도 방향**: `calibrate.py`를 실행하고 차 오른쪽에 손을 대 보세요. "우" 값이 줄지 않으면 `LIDAR_CLOCKWISE = False`
+- **초음파 반환값**: 매뉴얼 출력 `[172, 14]`를 [전방, 후방]으로 해석했습니다
+- **YOLO 박스 좌표**: 매뉴얼 예제처럼 -1~1 정규화 좌표로 가정했습니다
+- **CdS 방향**: 값이 작을수록 어두운지 확인 (`DARK_WHEN_BELOW`, `DARK_LIGHT_LEVEL`)
+- PID 값(`KP`, `KD`)과 속도는 트랙 폭·곡률에 맞게 조정하세요. 차가 좌우로 흔들리면 `KP`를 낮추고 `KD`를 높입니다

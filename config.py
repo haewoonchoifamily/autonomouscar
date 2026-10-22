@@ -1,0 +1,112 @@
+# -*- coding: utf-8 -*-
+"""
+AutoCar III 자율주행 설정값.
+
+모든 튜닝 값을 한 곳에 모았습니다. 트랙/조명/차량 개체마다 값이 달라지므로
+처음에는 calibrate.py 로 카메라 ROI·조향 방향을 확인한 뒤 조정하세요.
+(Jetson 의 Python 3.6 에서도 동작하도록 dataclass 를 쓰지 않았습니다.)
+"""
+
+
+class Config(object):
+    # ------------------------------------------------------------------ 카메라
+    CAM_W = 300                 # 매뉴얼 예제와 동일한 Camera(300, 300)
+    CAM_H = 300
+    ROI_TOP = 130               # 매뉴얼 Track_Follow 와 같은 img[130:280, :]
+    ROI_BOTTOM = 280
+
+    # ------------------------------------------------------------------ 차선 검출
+    # 'white' : 어두운 바닥 위 흰색 테이프/차선
+    # 'black' : 밝은 바닥 위 검정 테이프
+    # 'edge'  : 매뉴얼 change() 방식 (Canny + 팽창), 색에 무관
+    LINE_COLOR = 'white'
+    # 'two_lines'   : 좌/우 두 차선 사이를 주행
+    # 'center_line' : 한 줄(중앙선)을 따라 주행
+    LANE_MODE = 'two_lines'
+    WHITE_S_MAX = 60            # HSV 채도 상한 (흰색은 채도가 낮음)
+    WHITE_V_MIN = 170           # HSV 명도 하한
+    BLACK_V_MAX = 70            # 검정 테이프 명도 상한
+    CANNY_LOW = 50              # 매뉴얼 edge_detector 값
+    CANNY_HIGH = 150
+    SCAN_ROWS = 10              # ROI 안에서 가로로 훑어볼 행 수
+    MIN_RUN_PX = 3              # 이보다 얇은 픽셀 덩어리는 잡음으로 무시
+    MAX_RUN_PX = 80             # 이보다 넓으면 차선이 아니라 바닥 반사 등으로 간주
+    LANE_WIDTH_BOTTOM = 0.85    # ROI 맨 아래 행에서의 차선 폭 (영상 폭 대비 비율, 초기값)
+    LANE_WIDTH_TOP = 0.55       # ROI 맨 위 행에서의 차선 폭 (원근 때문에 더 좁음)
+    LOOKAHEAD = 0.45            # 목표점을 잡을 행 위치 (0=ROI 아래, 1=ROI 위)
+    MIN_CONFIDENCE = 0.3        # 차선을 찾은 행의 비율이 이보다 낮으면 '차선 잃음'
+
+    # 학습된 트랙 모델 (매뉴얼 10장, AI.Track_Follow_TF). 파일이 있으면 OpenCV 대신 사용
+    TRACK_MODEL = 'Track_Model.h5'
+
+    # ------------------------------------------------------------------ 조향 제어 (PID)
+    KP = 0.9
+    KI = 0.0
+    KD = 0.25
+    K_HEADING = 0.35            # 차선 기울기(진행 방향 오차) 보정 이득
+    STEER_RATE = 0.25           # 한 주기당 최대 조향 변화량 (급조향 방지)
+    STEER_TRIM = 0.0            # 휠 얼라인먼트 보정 (매뉴얼 6.2). calibrate.py 결과 입력
+
+    # ------------------------------------------------------------------ 속도 (0~99)
+    CRUISE_SPEED = 40
+    MIN_SPEED = 25              # 이보다 느리면 모터가 멈출 수 있음
+    CURVE_SLOWDOWN = 0.4        # |steer|=1 일 때 속도를 40% 줄임
+    LOST_SPEED = 25             # 차선을 잃었을 때 속도
+
+    # ------------------------------------------------------------------ 장애물 (cm)
+    STOP_DIST = 25              # 이보다 가까우면 즉시 정지
+    SLOW_DIST = 60              # 이보다 가까우면 감속 시작
+    CLEAR_HYST = 10             # 정지 해제 히스테리시스
+    REAR_MIN_DIST = 25          # 후진 가능한 최소 후방 거리
+    ULTRA_MIN = 10              # 매뉴얼: 초음파 측정 범위 10~180 cm
+    ULTRA_MAX = 180
+
+    USE_LIDAR = True            # LiDAR(옵션)가 없으면 자동으로 초음파만 사용
+    LIDAR_OFFSET_CM = 24        # 매뉴얼 12장: LiDAR 값에서 24cm 를 빼서 범퍼 기준 거리로 환산
+    LIDAR_CLOCKWISE = True      # RPLIDAR 는 시계방향으로 각도 증가 (90° = 오른쪽)
+    LIDAR_FRONT_HALF = 30       # 전방 섹터: ±30° (매뉴얼 센서 퓨전 예제). 좌/우 판단용
+    LIDAR_CORRIDOR_CM = 15      # 주행 통로 반폭 (차체 반폭 + 여유). 이 안의 물체만 '전방 장애물'
+    LIDAR_SIDE_FROM = 30        # 좌/우 섹터: 30° ~ 90°
+    LIDAR_SIDE_TO = 90
+    LIDAR_STALE_SEC = 1.0       # 이보다 오래된 스캔은 사용하지 않음
+
+    # 센서 퓨전 (매뉴얼 12장 칼만 필터 값)
+    FUSION_Q = 0.56
+    FUSION_R_LIDAR = 0.236
+    FUSION_R_ULTRA = 0.323
+    FUSION_GATE_CM = 15         # 두 센서 차이가 이보다 크면 가까운 값을 신뢰 (안전 우선)
+
+    # ------------------------------------------------------------------ 회피 주행
+    AVOID_ENABLE = True         # LiDAR 가 있을 때만 동작
+    BLOCK_WAIT_SEC = 2.0        # 막힌 뒤 이 시간 동안 기다렸다가 회피 시작
+    REVERSE_SEC = 1.0           # 최대 후진 시간 (전방이 SLOW_DIST 만큼 비면 더 빨리 끝남)
+    AVOID_SPEED = 30
+    PASS_SEC = 3.0              # 후진 후 장애물 옆을 지나가는 동안 차선 중앙에서 비켜 주행
+    PASS_BIAS = 0.5             # 그때 목표점을 옮기는 양 (offset 단위, 1=화면 반폭)
+    NUDGE_GAIN = 0.5            # 감속 구간에서 더 빈 쪽으로 살짝 비켜가는 이득
+
+    # ------------------------------------------------------------------ 차선 잃음
+    LOST_TIMEOUT_SEC = 2.0      # 이 시간 동안 차선을 못 찾으면 정지
+    USE_HEADING_HOLD = True     # 차선을 잃었을 때 9축 센서 yaw 로 방향 유지
+    K_YAW = 0.03                # yaw 오차(도) -> 조향
+    YAW_STEER_SIGN = 1          # 우회전 시 yaw 가 증가하면 1, 감소하면 -1 (calibrate.py)
+
+    # ------------------------------------------------------------------ 객체 탐지 (YOLO, 매뉴얼 11장)
+    YOLO_MODEL = 'tensorrt_demos/yolo/yolov4-tiny-custom.trt'
+    YOLO_EVERY = 3              # N 프레임마다 한 번 탐지 (처리량 확보)
+    YOLO_CLASSES = ['person', 'deer', 'lightstop', 'lightwait', 'lightgo', 'lightturn',
+                    'signcross', 'sign50', 'sign30', 'signturn', 'signstop']
+    SIGN_STOP_SEC = 3.0         # 정지 표지판에서 정지 시간
+    CROSS_STOP_SEC = 2.0        # 횡단보도에서 정지 시간
+    SIGN_COOLDOWN_SEC = 8.0     # 같은 표지판에 다시 반응하지 않는 시간
+    SPEED_LIMIT_30 = 30         # 매뉴얼 예제: sign30 -> forward(30)
+    SPEED_LIMIT_50 = 35         # 매뉴얼 예제: sign50 -> forward(35)
+    SPEED_LIMIT_SEC = 15.0
+
+    # ------------------------------------------------------------------ 기타 센서
+    BATTERY_LOW_V = 10.8        # 이하이면 경고 후 정지
+    DARK_LIGHT_LEVEL = 300      # CdS 값이 이 기준보다 어두우면 전조등 켬 (환경에 맞게)
+    DARK_WHEN_BELOW = True      # CdS 값이 작을수록 어두우면 True (회로에 따라 반대일 수 있음)
+    AUX_SENSOR_PERIOD = 1.0     # 배터리/조도 확인 주기(초)
+
+    LOOP_HZ = 20
