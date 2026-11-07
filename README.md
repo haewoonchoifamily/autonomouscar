@@ -26,7 +26,9 @@ signs.py        YOLO 탐지 결과 → 교통 규칙
 controller.py   조향 PID, 속도 결정, yaw 방향 유지
 hardware.py     실제 차량(pop) / PC 시뮬레이터
 calibrate.py    주행 전 점검·보정 도구
-teleop.py       PC 브라우저 원격 조종 (웹 서버)
+teleop.py       PC 브라우저 원격 조종 (웹 서버, 블루투스 옵션)
+teleop_web.py   원격 조종 화면 (teleop.py·bt_remote.py 공용)
+bt_remote.py    PC 에서 실행: 블루투스로 AutoCar 에 연결해 같은 화면을 띄움
 ```
 
 ## 주행 판단 순서
@@ -93,6 +95,37 @@ PC 브라우저에서 `http://192.168.101.101:8080` 에 접속합니다 (AutoCar
   화면의 '장애물 정지 끄기' 로 해제할 수 있지만 충돌에 주의하세요.
 - `autodrive.py` 나 Jupyter 노트북이 카메라를 쓰고 있으면 먼저 종료하세요.
 - PC 시뮬레이션: `python teleop.py --sim` 후 `http://127.0.0.1:8080`
+
+### 블루투스로 연결하기 (LAN 케이블 없이)
+
+PC 에서 `bt_remote.py` 가 블루투스(RFCOMM 채널 22)로 AutoCar 에 붙고, 같은 조종 화면을
+PC 의 `http://127.0.0.1:8080` 에 띄웁니다. 영상은 저화질로 초당 10장 정도, 응답은 약 0.1초입니다.
+Windows 는 Python 3.9 이상이 필요합니다 (추가 설치 없음).
+
+**처음 한 번: 페어링**
+
+1. AutoCar 에서 `python3 teleop.py --bt-pair` (2분 동안 페어링을 받습니다)
+2. PC 의 설정 → Bluetooth 및 장치 → 장치 추가 → Bluetooth 에서 AutoCar 이름을 고릅니다
+   (`teleop.py` 가 화면에 이름을 알려 줍니다. `hciconfig -a` 의 `Name` 과 같음)
+
+**운전할 때**
+
+```bash
+python3 teleop.py --bluetooth            # AutoCar 에서
+```
+
+```bash
+python bt_remote.py 40:1C:83:42:B4:FD    # PC 에서 (AutoCar 의 BT 주소: AutoCar 에서 hciconfig 의 'BD Address')
+```
+
+그다음 PC 브라우저에서 `http://127.0.0.1:8080` 에 접속합니다.
+
+- **페어링된 PC 만** 조종할 수 있습니다. 다른 기기의 연결은 거부하고, 페어링은 `--bt-pair` 동안에만 열립니다.
+- 블루투스가 끊기면 AutoCar 는 0.5초 안에 멈추고, PC 는 자동으로 다시 연결합니다 (Windows 는 30초쯤 걸릴 수 있음).
+- 화면 왼쪽 위에 `블루투스 120ms` 처럼 지연 시간이 보입니다.
+- `--bluetooth` 로 실행해도 LAN 웹 화면(`http://192.168.101.101:8080`)은 그대로 쓸 수 있습니다.
+- 블루투스 없이 시험: `python teleop.py --sim --port 8092 --bt-tcp 8093` 과
+  `python bt_remote.py --tcp 127.0.0.1:8093`
 
 ## PC에서 시뮬레이션
 

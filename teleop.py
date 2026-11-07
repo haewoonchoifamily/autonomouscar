@@ -15,6 +15,7 @@ PC 브라우저로 http://<AutoCar IP>:8080 에 접속하면 카메라 영상을
 실행 예
   AutoCar 에서     : python3 teleop.py            (브라우저: http://192.168.101.101:8080)
   LiDAR 도 사용     : python3 teleop.py --lidar
+  블루투스도 받기   : python3 teleop.py --bluetooth (PC 에서 python bt_remote.py <AutoCar BT 주소>)
   PC 시뮬레이션    : python teleop.py --sim       (브라우저: http://127.0.0.1:8080)
                      ('localhost' 는 Windows 에서 IPv6 를 먼저 시도해 요청마다 2초씩 늦어짐)
 
@@ -23,22 +24,24 @@ PC 브라우저로 http://<AutoCar IP>:8080 에 접속하면 카메라 영상을
 import argparse
 import json
 import os
-import socketserver
+import socket
+import subprocess
 import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import parse_qs, urlparse
 
 import cv2
 
 from config import Config
 from controller import clip
 from obstacle import LidarMonitor
+from teleop_web import Server, make_handler
 
 DEADMAN_SEC = 0.5           # 이 시간 동안 명령이 없으면 정지
 CONTROL_HZ = 20
 JPEG_QUALITY = 70
+BT_JPEG_QUALITY = 45        # 블루투스는 대역폭이 작아 화질을 낮춤
+BT_CHANNEL = 22             # RFCOMM 채널 (bt_remote.py 와 같아야 함, 낮은 번호는 헤드셋 등 시스템 서비스가 씀)
 
 
 class Teleop(object):
@@ -60,6 +63,8 @@ class Teleop(object):
         self._last_cmd = 0.0
         self._jpeg = None
         self._jpeg_id = 0
+        self._frame = None
+        self._small = (-1, None)    # 블루투스용 저화질 JPEG 캐시 (frame_id, bytes)
         self._status = {}
         self._running = True
         self._battery = None
@@ -78,6 +83,19 @@ class Teleop(object):
     def jpeg(self):
         with self._lock:
             return self._jpeg_id, self._jpeg
+
+    def small_jpeg(self):
+        """블루투스로 보낼 저화질 JPEG (같은 프레임은 한 번만 인코딩)."""
+        with self._lock:
+            fid, frame, cached = self._jpeg_id, self._frame, self._small
+        if frame is None:
+            return fid, None
+        if cached[0] != fid:
+            ok, buf = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, BT_JPEG_QUALITY])
+            cached = (fid, buf.tobytes() if ok else None)
+            with self._lock:
+                self._small = cached
+        return cached
 
     def status(self):
         with self._lock:
@@ -145,6 +163,7 @@ class Teleop(object):
         with self._lock:
             if jpg is not None:
                 self._jpeg = jpg
+                self._frame = frame
                 self._jpeg_id += 1
             self._status = {
                 'speed': speed, 'steer': round(steer, 2), 'connected': alive,
@@ -159,191 +178,127 @@ class Teleop(object):
             }
 
 
-class Server(socketserver.ThreadingMixIn, HTTPServer):
-    daemon_threads = True
-    allow_reuse_address = True
+# ---------------------------------------------------------------------- 블루투스 (RFCOMM)
+# 요청 (PC -> 차) : JSON 한 줄  {"speed":40, "steer":0.3, "override":false, "have":12}
+#                   have = PC 가 이미 받은 영상 번호 (같으면 영상을 다시 보내지 않음)
+# 응답 (차 -> PC) : JSON 한 줄  {상태..., "frame":13, "jpeg":8123}  + 이어서 jpeg 바이트
+# PC 는 응답을 받은 뒤 다음 요청을 보냅니다. 연결이 끊기면 데드맨으로 차가 멈춥니다.
+
+def bt_listen(channel):
+    s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
+    s.bind((socket.BDADDR_ANY, channel))
+    s.listen(1)
+    return s
 
 
-def make_handler(teleop):
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, *args):
+def bt_adapter_set(prop, dbus_value):
+    """BlueZ 어댑터 속성 변경 (root 불필요). 예: bt_adapter_set('Pairable', 'boolean:false')"""
+    subprocess.call(['dbus-send', '--system', '--dest=org.bluez', '--print-reply', '/org/bluez/hci0',
+                     'org.freedesktop.DBus.Properties.Set', 'string:org.bluez.Adapter1',
+                     'string:' + prop, 'variant:' + dbus_value],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def bt_make_connectable():
+    """PC 가 언제든 다시 연결할 수 있게 하되, 새 기기의 페어링은 막습니다.
+    (BlueZ 는 '검색 허용' 일 때만 연결을 받으므로 검색은 켜 두고 페어링은 끔)"""
+    bt_adapter_set('Pairable', 'boolean:false')
+    bt_adapter_set('DiscoverableTimeout', 'uint32:0')
+    bt_adapter_set('Discoverable', 'boolean:true')
+
+
+def bt_paired_addresses():
+    try:
+        out = subprocess.check_output(['bluetoothctl', 'paired-devices'], timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    return set(w.upper() for w in out.decode('utf-8', 'replace').split()
+               if len(w) == 17 and w.count(':') == 5)
+
+
+def bt_pair_window(seconds):
+    """seconds 동안 새 PC 의 페어링 요청을 자동 수락합니다 (--bt-pair)."""
+    agent = subprocess.Popen(['bluetoothctl'], stdin=subprocess.PIPE,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def say(cmd):
+        agent.stdin.write((cmd + '\n').encode('ascii'))
+        agent.stdin.flush()
+
+    try:
+        say('agent NoInputNoOutput')
+        time.sleep(1)
+        say('default-agent')
+        time.sleep(1)
+        bt_adapter_set('Pairable', 'boolean:true')
+        bt_adapter_set('Discoverable', 'boolean:true')
+        print('[teleop] %d초 동안 페어링을 받습니다. PC 의 블루투스 설정에서 "%s" 를 추가하세요.'
+              % (seconds, socket.gethostname()))
+        end = time.time() + seconds
+        while time.time() < end:
+            time.sleep(2)
+            say('yes')          # 에이전트의 "Authorize ... (yes/no)" 질문에 응답
+    except (OSError, ValueError):
+        pass
+    finally:
+        bt_adapter_set('Pairable', 'boolean:false')
+        try:
+            say('quit')
+        except (OSError, ValueError):
             pass
-
-        def _send(self, body, ctype):
-            self.send_response(200)
-            self.send_header('Content-Type', ctype)
-            self.send_header('Content-Length', str(len(body)))
-            self.send_header('Cache-Control', 'no-store')
-            self.end_headers()
-            self.wfile.write(body)
-
-        def do_GET(self):
-            url = urlparse(self.path)
-            if url.path == '/':
-                self._send(PAGE.encode('utf-8'), 'text/html; charset=utf-8')
-            elif url.path == '/cmd':
-                q = parse_qs(url.query)
-                try:
-                    teleop.command(float(q.get('speed', ['0'])[0]),
-                                   float(q.get('steer', ['0'])[0]),
-                                   q.get('override', ['0'])[0] == '1')
-                except ValueError:
-                    self.send_error(400)
-                    return
-                self._send(json.dumps(teleop.status()).encode('utf-8'), 'application/json')
-            elif url.path == '/stream':
-                self._stream()
-            else:
-                self.send_error(404)
-
-        def _stream(self):
-            self.send_response(200)
-            self.send_header('Content-Type', 'multipart/x-mixed-replace; boundary=frame')
-            self.send_header('Cache-Control', 'no-store')
-            self.end_headers()
-            last = -1
-            try:
-                while True:
-                    fid, jpg = teleop.jpeg()
-                    if jpg is None or fid == last:
-                        time.sleep(0.02)
-                        continue
-                    last = fid
-                    self.wfile.write(b'--frame\r\nContent-Type: image/jpeg\r\n')
-                    self.wfile.write(('Content-Length: %d\r\n\r\n' % len(jpg)).encode('ascii'))
-                    self.wfile.write(jpg)
-                    self.wfile.write(b'\r\n')
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                pass
-
-    return Handler
+        agent.kill()
+        print('[teleop] 페어링 창을 닫았습니다. 페어링된 PC: %s'
+              % (', '.join(sorted(bt_paired_addresses())) or '없음'))
 
 
-PAGE = r"""<!doctype html>
-<html lang="ko"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
-<title>AutoCar 원격 조종</title>
-<style>
-  :root { --bg:#14161a; --panel:#1f2329; --line:#30353d; --text:#e8eaed; --dim:#9aa0a6;
-          --accent:#4c8bf5; --warn:#f2a33a; --stop:#e5484d; --ok:#3fb950; }
-  * { box-sizing:border-box; }
-  body { margin:0; background:var(--bg); color:var(--text);
-         font:15px/1.4 system-ui, -apple-system, "Malgun Gothic", sans-serif; }
-  main { max-width:960px; margin:0 auto; padding:16px; display:grid; gap:16px;
-         grid-template-columns: minmax(0,1fr) 300px; }
-  @media (max-width: 760px) { main { grid-template-columns: 1fr; } }
-  .cam { position:relative; background:#000; border-radius:10px; overflow:hidden; aspect-ratio:1/1; }
-  .cam img { width:100%; height:100%; object-fit:contain; display:block; }
-  .badge { position:absolute; top:10px; left:10px; padding:4px 10px; border-radius:99px;
-           font-weight:600; font-size:13px; background:rgba(0,0,0,.6); }
-  .alert { position:absolute; bottom:10px; left:50%; transform:translateX(-50%); padding:6px 14px;
-           border-radius:8px; background:var(--stop); font-weight:600; display:none; }
-  .panel { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px; }
-  h1 { font-size:17px; margin:0 0 10px; }
-  .grid { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; }
-  .stat { background:var(--bg); border-radius:8px; padding:8px; text-align:center; }
-  .stat b { display:block; font-size:20px; font-variant-numeric:tabular-nums; }
-  .stat span { color:var(--dim); font-size:12px; }
-  .pad { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; margin-top:12px; }
-  .pad button { height:64px; font-size:22px; border:1px solid var(--line); border-radius:10px;
-                background:var(--bg); color:var(--text); touch-action:none; user-select:none; }
-  .pad button.on { background:var(--accent); border-color:var(--accent); }
-  .pad .stopbtn { background:var(--stop); border-color:var(--stop); font-size:15px; font-weight:700; }
-  label { display:block; margin-top:12px; color:var(--dim); font-size:13px; }
-  input[type=range] { width:100%; }
-  .row { display:flex; justify-content:space-between; align-items:center; }
-  .keys { color:var(--dim); font-size:12px; margin-top:12px; line-height:1.6; }
-  kbd { background:var(--bg); border:1px solid var(--line); border-radius:4px; padding:0 5px; }
-  .bar { height:8px; background:var(--bg); border-radius:4px; margin-top:6px; position:relative; }
-  .bar i { position:absolute; top:0; bottom:0; left:50%; width:3px; background:var(--accent); border-radius:2px; }
-</style></head>
-<body><main>
-  <section>
-    <div class="cam">
-      <img id="cam" src="/stream" alt="AutoCar 카메라">
-      <div class="badge" id="conn">연결 중…</div>
-      <div class="alert" id="alert"></div>
-    </div>
-  </section>
-  <section class="panel">
-    <h1>AutoCar 원격 조종</h1>
-    <div class="grid">
-      <div class="stat"><b id="spd">0</b><span>속도</span></div>
-      <div class="stat"><b id="front">-</b><span>전방 cm</span></div>
-      <div class="stat"><b id="rear">-</b><span>후방 cm</span></div>
-      <div class="stat"><b id="lidarL">-</b><span>LiDAR 좌</span></div>
-      <div class="stat"><b id="lidarR">-</b><span>LiDAR 우</span></div>
-      <div class="stat"><b id="bat">-</b><span>배터리 V</span></div>
-    </div>
-    <div class="bar"><i id="steerbar"></i></div>
-    <div class="pad">
-      <span></span><button data-k="up">▲</button><span></span>
-      <button data-k="left">◀</button><button class="stopbtn" data-k="stop">정지</button><button data-k="right">▶</button>
-      <span></span><button data-k="down">▼</button><span></span>
-    </div>
-    <label><span class="row"><span>최대 속도</span><b id="speedv"></b></span>
-      <input type="range" id="speed" min="25" max="99" value="40"></label>
-    <label><span class="row"><span>조향 크기</span><b id="steerv"></b></span>
-      <input type="range" id="steer" min="20" max="100" value="80"></label>
-    <label class="row"><span>장애물 정지 끄기 (주의)</span><input type="checkbox" id="override"></label>
-    <div class="keys"><kbd>↑</kbd><kbd>W</kbd> 전진 · <kbd>↓</kbd><kbd>S</kbd> 후진 ·
-      <kbd>←</kbd><kbd>A</kbd> / <kbd>→</kbd><kbd>D</kbd> 조향 · <kbd>Space</kbd> 정지<br>
-      창을 벗어나거나 연결이 끊기면 차가 자동으로 멈춥니다.</div>
-  </section>
-</main>
-<script>
-const held = new Set();
-const keymap = {ArrowUp:'up', KeyW:'up', ArrowDown:'down', KeyS:'down',
-                ArrowLeft:'left', KeyA:'left', ArrowRight:'right', KeyD:'right', Space:'stop'};
-const $ = id => document.getElementById(id);
-let steer = 0, stopUntil = 0, inflight = false;
+def tcp_listen(port):
+    """블루투스 없이 같은 프로토콜을 시험할 때 (--bt-tcp)."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(('0.0.0.0', port))
+    s.listen(1)
+    return s
 
-function press(k, on) {
-  if (k === 'stop') { if (on) { held.clear(); stopUntil = Date.now() + 500; } }
-  else if (on) held.add(k); else held.delete(k);
-  document.querySelectorAll('.pad button[data-k]').forEach(b => b.classList.toggle('on', held.has(b.dataset.k)));
-}
-addEventListener('keydown', e => { const k = keymap[e.code]; if (k) { press(k, true); e.preventDefault(); } });
-addEventListener('keyup', e => { const k = keymap[e.code]; if (k) { press(k, false); e.preventDefault(); } });
-addEventListener('blur', () => press('stop', true));
-document.addEventListener('visibilitychange', () => { if (document.hidden) press('stop', true); });
-document.querySelectorAll('.pad button[data-k]').forEach(b => {
-  const k = b.dataset.k;
-  b.addEventListener('pointerdown', e => { b.setPointerCapture(e.pointerId); press(k, true); });
-  ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(t => b.addEventListener(t, () => press(k, false)));
-});
-const showSliders = () => { $('speedv').textContent = $('speed').value; $('steerv').textContent = $('steer').value + '%'; };
-$('speed').oninput = showSliders; $('steer').oninput = showSliders; showSliders();
 
-function tick() {
-  const maxSpd = +$('speed').value, maxSteer = $('steer').value / 100;
-  const stopping = Date.now() < stopUntil;
-  const fwd = !stopping && held.has('up'), back = !stopping && held.has('down');
-  const target = (held.has('right') ? 1 : 0) - (held.has('left') ? 1 : 0);
-  steer += Math.max(-0.25, Math.min(0.25, target * maxSteer - steer));   // 부드럽게 꺾기
-  const speed = fwd === back ? 0 : (fwd ? maxSpd : -maxSpd);
-  $('steerbar').style.left = (50 + steer * 48) + '%';
-  if (inflight) return;
-  inflight = true;
-  fetch(`/cmd?speed=${speed}&steer=${steer.toFixed(2)}&override=${$('override').checked ? 1 : 0}`, {cache: 'no-store'})
-    .then(r => r.json()).then(show).catch(() => offline())
-    .finally(() => { inflight = false; });
-}
-function show(s) {
-  $('conn').textContent = '연결됨'; $('conn').style.color = 'var(--ok)';
-  $('spd').textContent = s.speed;
-  $('front').textContent = s.front ?? '-'; $('rear').textContent = s.rear ?? '-';
-  $('lidarL').textContent = s.lidar?.left ?? '-'; $('lidarR').textContent = s.lidar?.right ?? '-';
-  $('bat').textContent = s.battery == null ? '-' : s.battery.toFixed(1);
-  $('alert').textContent = s.blocked ? s.blocked + ' — 정지' : '';
-  $('alert').style.display = s.blocked ? 'block' : 'none';
-  if ($('speed').max != s.max_speed) { $('speed').max = s.max_speed; showSliders(); }
-}
-function offline() { $('conn').textContent = '연결 끊김'; $('conn').style.color = 'var(--stop)'; }
-setInterval(tick, 100);
-</script>
-</body></html>
-"""
+def serve_link(listener, teleop, name, allow=None):
+    """PC 한 대씩 받아 명령을 전달하고 상태·영상을 돌려줍니다 (스레드에서 실행).
+    allow 가 있으면 allow() 에 들어 있는 주소(페어링된 PC)만 받습니다."""
+    while True:
+        conn, addr = listener.accept()
+        if allow is not None and addr[0].upper() not in allow():
+            print('[teleop] %s 거부: %s (페어링되지 않은 기기)' % (name, addr[0]))
+            conn.close()
+            continue
+        print('[teleop] %s 연결: %s' % (name, addr[0]))
+        conn.settimeout(2.0)
+        rfile = conn.makefile('rb')
+        try:
+            while True:
+                line = rfile.readline(1024)
+                if not line:
+                    break
+                req = json.loads(line.decode('utf-8'))
+                teleop.command(float(req.get('speed', 0)), float(req.get('steer', 0)),
+                               bool(req.get('override', False)))
+                fid, jpg = teleop.small_jpeg()
+                if jpg is None or fid == req.get('have'):
+                    jpg = b''
+                st = teleop.status()
+                st['frame'] = fid
+                st['jpeg'] = len(jpg)
+                conn.sendall(json.dumps(st).encode('utf-8') + b'\n' + jpg)
+        except (OSError, ValueError) as e:
+            print('[teleop] %s 오류: %s' % (name, e))
+        finally:
+            rfile.close()
+            conn.close()
+            print('[teleop] %s 연결 끊김' % name)
+
+
+def start_link(listener, teleop, name, allow=None):
+    t = threading.Thread(target=serve_link, args=(listener, teleop, name, allow))
+    t.daemon = True
+    t.start()
 
 
 def main():
@@ -352,6 +307,13 @@ def main():
     p.add_argument('--port', type=int, default=8080)
     p.add_argument('--max-speed', type=int, default=60, help='브라우저에서 낼 수 있는 최대 속도 (0~99)')
     p.add_argument('--lidar', action='store_true', help='LiDAR 도 전방 장애물 판단에 사용')
+    p.add_argument('--bluetooth', action='store_true',
+                   help='블루투스(RFCOMM)로도 조종 받기 (PC 에서 bt_remote.py 실행)')
+    p.add_argument('--bt-channel', type=int, default=BT_CHANNEL, help='RFCOMM 채널 (기본 %d)' % BT_CHANNEL)
+    p.add_argument('--bt-pair', type=int, nargs='?', const=120, metavar='SEC',
+                   help='시작 후 SEC초(기본 120) 동안 새 PC 의 블루투스 페어링 받기')
+    p.add_argument('--bt-tcp', type=int, metavar='PORT',
+                   help='블루투스 대신 TCP 로 같은 프로토콜 열기 (시험용)')
     args = p.parse_args()
 
     cfg = Config()
@@ -365,6 +327,21 @@ def main():
 
     teleop = Teleop(hw, cfg, max_speed=int(clip(args.max_speed, cfg.MIN_SPEED, 99)))
     teleop.start()
+    if args.bluetooth or args.bt_pair:
+        try:
+            start_link(bt_listen(args.bt_channel), teleop, '블루투스', allow=bt_paired_addresses)
+            bt_make_connectable()
+            print('[teleop] 블루투스 대기 중: 채널 %d, 페어링된 PC 만 허용 (%s)'
+                  % (args.bt_channel, ', '.join(sorted(bt_paired_addresses())) or '아직 없음 → --bt-pair'))
+        except (OSError, AttributeError) as e:
+            print('[teleop] 블루투스를 열 수 없습니다: %s' % e)
+        if args.bt_pair:
+            t = threading.Thread(target=bt_pair_window, args=(args.bt_pair,))
+            t.daemon = True
+            t.start()
+    if args.bt_tcp:
+        start_link(tcp_listen(args.bt_tcp), teleop, 'TCP')
+        print('[teleop] TCP 시험 포트 %d 대기 중' % args.bt_tcp)
     server = Server(('0.0.0.0', args.port), make_handler(teleop))
     print('[teleop] 브라우저에서 http://<AutoCar IP>:%d 에 접속하세요 (Ctrl+C 로 종료)' % args.port)
     try:
