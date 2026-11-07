@@ -146,8 +146,12 @@ class SimCar(object):
     MAX_CURV = 2.2              # steer=1 일 때 곡률 (1/m)
     SPEED_SCALE = 0.012         # speed 1 당 m/s
 
-    def __init__(self, cfg, obstacle_at=None, seed=0):
+    def __init__(self, cfg, obstacle_at=None, seed=0, center_line=False, laser_at=None, walls=None):
         self.cfg = cfg
+        self.center_line = center_line  # 차선 가운데에 기준선을 그림
+        self.laser_at = laser_at        # 이 주행거리(m) 지점 바닥에 녹색 레이저 점
+        self.laser_lat = 0.10           # 레이저 점의 가로 위치 (m, + 오른쪽)
+        self.walls = walls              # 차선 중앙에서 좌우 벽까지 거리(m). LiDAR 에 보임
         self.rng = np.random.RandomState(seed)
         self.e = 0.03
         self.psi = 0.0
@@ -218,7 +222,7 @@ class SimCar(object):
             d = 0.15 + 2.0 * r * r
             px_per_m = 330.0 * (0.25 + 0.75 * (y - horizon) / float(H - horizon))
             center = -self.e - self.psi * d + 0.5 * k * d * d
-            for side in (-1, 1):
+            for side in ((-1, 0, 1) if self.center_line else (-1, 1)):
                 x = W / 2.0 + (center + side * self.LANE_HALF) * px_per_m
                 half = max(1, int(0.012 * px_per_m))
                 x0, x1 = int(x) - half, int(x) + half
@@ -229,6 +233,16 @@ class SimCar(object):
             size = int(_clip(60 / (gap + 0.2), 8, 200))
             cx = int(W / 2 + (self.obstacle_lat - self.e) * 300)
             cv2.rectangle(img, (cx - size // 2, H - 40 - size), (cx + size // 2, H - 40), (30, 30, 200), -1)
+        if self.laser_at is not None:
+            d = self.laser_at - self.s
+            if 0.16 <= d <= 2.15:
+                r = math.sqrt((d - 0.15) / 2.0)
+                y = int(H - r * (H - horizon))
+                px_per_m = 330.0 * (0.25 + 0.75 * (y - horizon) / float(H - horizon))
+                center = -self.e - self.psi * d + 0.5 * k * d * d
+                x = int(W / 2.0 + (center + self.laser_lat) * px_per_m)
+                cv2.circle(img, (x, y), 4, (60, 255, 60), -1)       # 녹색 점 + 포화된 흰 중심
+                cv2.circle(img, (x, y), 1, (255, 255, 255), -1)
         return img
 
     def ultrasonic(self):
@@ -263,6 +277,13 @@ class SimCar(object):
                     t = lidar_gap / fx
                     if abs(fy * t - lat) < 0.08:
                         dist = min(dist, t * 1000.0)
+            if self.walls:
+                ang = math.radians(deg if self.cfg.LIDAR_CLOCKWISE else -deg)
+                fy_lane = math.sin(ang + self.psi)                 # 차선 기준 가로 방향 (+ 오른쪽)
+                if fy_lane > 0.02:
+                    dist = min(dist, (self.walls - self.e) / fy_lane * 1000.0)
+                elif fy_lane < -0.02:
+                    dist = min(dist, (self.walls + self.e) / -fy_lane * 1000.0)
             pts.append((deg, dist, 47.0))
         return pts
 

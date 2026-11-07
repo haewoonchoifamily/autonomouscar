@@ -55,7 +55,7 @@ class BtLink(object):
         self._connect = connect
         self._label = label
         self._lock = threading.Lock()
-        self._cmd = (0.0, 0.0, False)
+        self._cmd = (0.0, 0.0, False, 'manual', False)
         self._last_cmd = 0.0
         self._status = {}
         self._up = False
@@ -67,10 +67,11 @@ class BtLink(object):
         self._rtt = None
 
     # ---------------------------------------------------------------- 웹 화면에서 호출
-    def command(self, speed, steer, override):
+    def command(self, speed, steer, override, mode='manual', overlay=False, client=None, stop=False):
         with self._lock:
-            self._cmd = (speed, steer, override)
+            self._cmd = (0.0 if stop else speed, steer, override, mode, overlay)
             self._last_cmd = time.time()
+        return True
 
     def status(self):
         with self._lock:
@@ -123,11 +124,12 @@ class BtLink(object):
             while True:
                 t0 = time.time()
                 with self._lock:
-                    speed, steer, override = self._cmd
+                    speed, steer, override, mode, overlay = self._cmd
                     if t0 - self._last_cmd > DEADMAN_SEC:
                         speed = 0.0
                     have = self._have
-                req = {'speed': speed, 'steer': steer, 'override': override, 'have': have}
+                req = {'speed': speed, 'steer': steer, 'override': override, 'have': have,
+                       'mode': mode, 'overlay': overlay}
                 sock.sendall(json.dumps(req).encode('utf-8') + b'\n')
 
                 line = rfile.readline(4096)

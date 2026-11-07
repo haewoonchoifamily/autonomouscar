@@ -1,0 +1,3 @@
+# teleop.py 가 만드는 https 자체 서명 인증서 (기기마다 다름, 비밀 키 포함)
+.cert/
+__pycache__/

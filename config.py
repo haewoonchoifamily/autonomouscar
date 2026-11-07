@@ -111,3 +111,32 @@ class Config(object):
     AUX_SENSOR_PERIOD = 1.0     # 배터리/조도 확인 주기(초)
 
     LOOP_HZ = 20
+
+    # ------------------------------------------------------------------ 원격 조종 보조 주행 (teleop.py)
+    # 1 m 감속: LiDAR 로 전진 중 전방, 후진 중 후방에 물체가 있으면 속도를 줄이고 정지를 준비
+    SLOW_ZONE_CM = 100
+    SLOW_ZONE_FACTOR = 0.5      # 감속 비율. 결과가 MIN_SPEED 보다 작으면 MIN_SPEED 로 달림
+    LIDAR_REAR_OFFSET_CM = 12   # LiDAR 중심에서 뒤 범퍼까지 (차에서 재서 맞추세요)
+    LIDAR_MIN_RANGE_CM = 12     # 이보다 가까운 점은 차체에 맞은 반사로 보고 무시
+
+    # LiDAR 중앙 유지: 좌우 여유 공간이 같아지도록 조향
+    CENTER_RANGE_CM = 150       # 좌우 벽이 모두 이 거리 안이면 가운데로
+    CENTER_WALL_CM = 50         # 한쪽만 이 거리 안이면 그 벽에서 멀어지도록
+    K_CENTER = 1.2              # (우 - 좌) / (우 + 좌) -> 조향
+    CENTER_STEER_MAX = 0.6
+
+    # 카메라 기준선(가운데 선) 추종: lane.py 의 center_line 방식과 LINE_COLOR 를 사용
+    LINE_MIN_CONF = 0.4         # 기준선을 찾은 정도가 이보다 낮으면 LiDAR 중앙 유지로 전환
+    LINE_ACQUIRE_OFFSET = 0.3   # 처음 잡을 때 기준선이 화면 가운데에서 이 범위(-1~1) 안이어야 함
+
+    # 레이저 점 (532nm 녹색 레이저 포인터)
+    LASER_G_MIN = 150           # 녹색 채널 하한
+    LASER_GREEN_MARGIN = 50     # G 가 R·B 보다 이만큼 커야 녹색으로 봄
+    LASER_MIN_AREA = 2          # 점 크기 (픽셀 수)
+    LASER_MAX_AREA = 600        # 이보다 큰 녹색 물체는 레이저 점이 아님
+    LASER_CONFIRM_FRAMES = 2    # 연속 이 프레임 이상 보여야 점으로 인정 (반짝임 잡음 제거)
+    LASER_HOLD_SEC = 0.4        # 점이 잠깐 사라져도 이 시간 동안은 마지막 위치 유지
+    LASER_ARRIVE_Y = 0.88       # 점이 영상 아래쪽 이 비율보다 내려오면 도착
+    LASER_NEAR_Y = 0.65         # 이보다 아래면 가까워진 것으로 보고 속도를 줄임
+    LASER_NEAR_FACTOR = 0.6
+    K_LASER = 1.0               # 점의 가로 위치(-1~1) -> 조향

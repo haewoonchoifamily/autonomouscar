@@ -32,12 +32,15 @@ import time
 
 import cv2
 
+from assist import LaserDetector, LineFollower, center_steer, draw_overlay
 from config import Config
 from controller import clip
 from obstacle import LidarMonitor
 from teleop_web import Server, make_handler
 
 DEADMAN_SEC = 0.5           # 이 시간 동안 명령이 없으면 정지
+OWNER_SEC = 1.0             # 조종 기기가 이 시간 동안 명령이 없으면 조종권 해제
+OWNER_IDLE_SEC = 2.0        # 조종 기기가 이 시간 동안 멈춰 있으면 다른 기기가 운전을 시작할 수 있음
 CONTROL_HZ = 20
 JPEG_QUALITY = 70
 BT_JPEG_QUALITY = 45        # 블루투스는 대역폭이 작아 화질을 낮춤
@@ -48,6 +51,10 @@ class Teleop(object):
     """하드웨어는 이 클래스의 제어 스레드에서만 다룹니다 (HTTP 스레드는 명령만 전달)."""
 
     SENSORS = ('camera', 'ultrasonic', 'lidar')
+    # manual : 키보드/버튼으로 직접 운전
+    # auto   : 가운데 기준선이 보이면 따라가고, 안 보이면 LiDAR 로 통로 가운데를 유지
+    # laser  : 532nm 레이저 점이 가리키는 곳까지 가서 멈춤
+    MODES = ('manual', 'auto', 'laser')
 
     def __init__(self, hw, cfg, max_speed, lidar_on=False):
         self.hw = hw
@@ -67,7 +74,21 @@ class Teleop(object):
         self._speed = 0             # 요청 속도 -max~max (음수=후진)
         self._steer = 0.0           # 요청 조향 -1(좌)~1(우)
         self._override = False      # True 면 장애물 정지 해제
+        self._mode = 'manual'
+        self._overlay = False       # 수동 모드에서도 영상 분석 결과를 그릴지
         self._last_cmd = 0.0
+        self.line = LineFollower(cfg)
+        self.laser = LaserDetector(cfg)
+        self._go_prev = False
+        self._auto_steer = 0.0
+        self._loop_ms = None
+        self._gear = 'P'            # 켜질 때는 항상 주차. D 로 바꿔야 움직임
+        self.sim = False
+        self.https_port = None
+        # 조종권: 여러 기기가 화면을 열어도 한 기기만 운전. 정지는 누구나 가능
+        self._owner = None          # 조종 중인 기기 id
+        self._owner_seen = 0.0      # 그 기기의 마지막 명령 시각
+        self._owner_active = 0.0    # 그 기기가 마지막으로 '움직이라는' 명령을 보낸 시각
         self._jpeg = None
         self._jpeg_id = 0
         self._frame = None
@@ -80,12 +101,36 @@ class Teleop(object):
         self._thread.daemon = True
 
     # ---------------------------------------------------------------- HTTP 스레드에서 호출
-    def command(self, speed, steer, override):
+    def command(self, speed, steer, override, mode='manual', overlay=False, client=None, stop=False):
+        """
+        mode 가 auto/laser 이면 speed > 0 은 '출발' 뜻이고, 조향은 차가 정합니다.
+        반환값: 이 기기가 조종권을 가졌으면 True, 다른 기기가 운전 중이라 무시했으면 False.
+          - 조종 중인 기기가 OWNER_SEC 동안 조용하면(창 닫힘) 아무 기기나 조종권을 얻음
+          - 조종 중인 기기가 OWNER_IDLE_SEC 동안 움직이지 않으면, 움직이는 명령을 보낸 기기가 가져감
+          - stop=True (정지 버튼) 는 누가 보내든 바로 멈추고 조종권도 가져감
+        """
+        now = time.time()
+        client = client or 'default'
+        active = speed != 0 or abs(steer) > 0.01
         with self._lock:
+            owner_here = self._owner is not None and now - self._owner_seen < OWNER_SEC
+            if stop:
+                speed, steer, active = 0, 0.0, False
+            elif owner_here and client != self._owner:
+                if not (active and now - self._owner_active > OWNER_IDLE_SEC):
+                    return False                # 보기 전용
+            if client != self._owner:
+                print('[teleop] 조종 기기 변경: %s' % client)
+            self._owner, self._owner_seen = client, now
+            if active:
+                self._owner_active = now
             self._speed = int(clip(speed, -self.max_speed, self.max_speed))
             self._steer = clip(steer, -1.0, 1.0)
             self._override = override
-            self._last_cmd = time.time()
+            self._mode = mode if mode in self.MODES else 'manual'
+            self._overlay = bool(overlay)
+            self._last_cmd = now
+        return True
 
     def jpeg(self):
         with self._lock:
@@ -108,6 +153,40 @@ class Teleop(object):
         with self._lock:
             return dict(self._status)
 
+    def set_gear(self, gear, client=None):
+        """P: 주차 (모든 주행 명령 무시), D: 주행. P 는 누구나, 언제든 걸 수 있음."""
+        gear = 'D' if gear == 'D' else 'P'
+        with self._lock:
+            if gear != self._gear:
+                print('[teleop] 기어 %s (%s)' % (gear, client or '-'))
+            self._gear = gear
+            self._speed, self._steer = 0, 0.0
+            if self._status:
+                self._status['gear'] = gear
+        # 실제 정지는 다음 제어 주기(50ms 이내)에 제어 스레드가 함 (하드웨어는 그 스레드만 다룸)
+
+    def shutdown(self):
+        """AutoCar 를 주차로 바꾸고 Jetson 전원을 끕니다. 반환: (성공, 메시지)"""
+        self.set_gear('P')
+        if self.sim:
+            return False, '시뮬레이션에서는 PC 를 끄지 않습니다.'
+        cmds = [['systemctl', '--no-ask-password', 'poweroff'],
+                ['sudo', '-n', '/sbin/shutdown', '-h', 'now']]
+        errors = []
+        for cmd in cmds:
+            try:
+                p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10)
+            except (OSError, subprocess.SubprocessError) as e:
+                errors.append(str(e))
+                continue
+            if p.returncode == 0:
+                print('[teleop] 시스템 종료: %s' % ' '.join(cmd))
+                return True, 'AutoCar 를 끄는 중입니다. 화면이 꺼지고 팬이 멈추면 전원 스위치를 내려도 됩니다.'
+            errors.append(p.stdout.decode('utf-8', 'replace').strip()[:120])
+        print('[teleop] 시스템 종료 실패: %s' % ' / '.join(errors))
+        return False, ('종료 권한이 없습니다. AutoCar 터미널에서 한 번만 실행하세요: '
+                       'echo "soda ALL=(root) NOPASSWD: /sbin/shutdown" | sudo tee /etc/sudoers.d/autocar-shutdown')
+
     def set_sensors(self, changes):
         """{'camera': bool, 'ultrasonic': bool, 'lidar': bool} 중 바꿀 것만."""
         with self._lock:
@@ -127,7 +206,7 @@ class Teleop(object):
             if self._status:            # 다음 제어 주기 전에도 응답에 바뀐 값이 보이도록
                 s = self._sensors
                 self._status['sensors'] = dict(s)
-                self._status['guard'] = {'front': s['ultrasonic'] or s['lidar'], 'rear': s['ultrasonic']}
+                self._status['guard'] = {'front': s['ultrasonic'] or s['lidar'], 'rear': s['ultrasonic'] or s['lidar']}
 
     def lidar_view(self):
         """LiDAR 화면용: 점 [(각도°, cm)], 섹터 거리, 초당 스캔 수"""
@@ -161,6 +240,8 @@ class Teleop(object):
             except Exception as e:
                 print('[teleop] 제어 오류: %s' % e)
                 self.hw.stop()
+            ms = (time.time() - t0) * 1000.0
+            self._loop_ms = ms if self._loop_ms is None else 0.9 * self._loop_ms + 0.1 * ms
             time.sleep(max(0.0, period - (time.time() - t0)))
         self.hw.stop()
 
@@ -168,15 +249,23 @@ class Teleop(object):
         cfg = self.cfg
         with self._lock:
             speed, steer, override = self._speed, self._steer, self._override
+            mode, overlay = self._mode, self._overlay
             alive = now - self._last_cmd < DEADMAN_SEC
             on = dict(self._sensors)
+            gear = self._gear
+        if gear != 'D':                         # 주차: 어떤 입력(키·기울기·자동·블루투스)도 무시
+            speed, steer, alive = 0, 0.0, False
 
+        # ------------------------------------------------------------ 센서 읽기
         frame = self.hw.frame() if on['camera'] else None
         us_front, us_rear = self.hw.ultrasonic() if on['ultrasonic'] else (None, None)
-        sectors = self.lidar.snapshot() if (self.lidar is not None and on['lidar']) else None
-        front, rear = us_front, us_rear
-        if sectors is not None and sectors.front is not None:
-            front = sectors.front if front is None else min(front, sectors.front)
+        lidar_on = self.lidar is not None and on['lidar']
+        sectors = self.lidar.snapshot() if lidar_on else None
+        points = self.lidar.view()[0] if (lidar_on and sectors is not None) else []
+        ld_front = sectors.front if sectors is not None else None
+        ld_rear = sectors.rear if sectors is not None else None
+        front = _min(us_front, ld_front)        # 정지 판단: 초음파·LiDAR 중 가까운 값
+        rear = _min(us_rear, ld_rear)
         if frame is not None:
             if self._t_frame is not None:
                 fps = 1.0 / max(1e-3, now - self._t_frame)
@@ -188,6 +277,63 @@ class Teleop(object):
             self._t_aux = now
             self._battery = self.hw.battery()
 
+        # ------------------------------------------------------------ 영상 분석 (실시간)
+        line = laser = None
+        if frame is not None and (mode == 'auto' or overlay):
+            line = self.line.process(frame)
+        if frame is not None and (mode == 'laser' or overlay):
+            laser = self.laser.process(frame, now)
+
+        # ------------------------------------------------------------ 보조 주행
+        go = mode != 'manual' and speed > 0 and alive
+        if go and not self._go_prev:            # '출발' 을 누른 순간: 새 목표로 시작
+            self.laser.reset()
+            laser = None
+            self._auto_steer = steer = 0.0
+        self._go_prev = go
+        source, state, side = 'manual', '', (None, None)
+        if mode != 'manual':
+            target = 0.0
+            if mode == 'auto':
+                c_steer, l_wall, r_wall = center_steer(points, cfg) if points else (None, None, None)
+                side = (l_wall, r_wall)
+                if line is not None and self.line.found():
+                    target, source, state = self.line.steer(), 'line', '기준선 따라가는 중'
+                elif c_steer is not None:
+                    target, source, state = c_steer, 'lidar', 'LiDAR 로 통로 가운데 유지'
+                else:
+                    source = 'none'
+                    state = '기준선·벽 없음 — 직진' if (frame is not None or lidar_on) else '카메라·LiDAR 꺼짐 — 직진'
+            else:   # laser
+                source = 'laser'
+                if frame is None:
+                    speed, state = 0, '카메라가 꺼져 있어 레이저를 볼 수 없음'
+                elif self.laser.arrived:
+                    speed, state = 0, '레이저 지점 도착'
+                elif laser is not None:
+                    target = self.laser.steer()
+                    if laser['y'] >= cfg.LASER_NEAR_Y:
+                        speed = int(speed * cfg.LASER_NEAR_FACTOR)
+                    state = '레이저 점으로 가는 중'
+                else:
+                    speed, state = 0, '레이저 점을 찾는 중 — 바닥에 비춰 주세요'
+            if not go:
+                speed = 0
+                state = state if (mode == 'laser' and self.laser.arrived) else '대기 — 출발을 누르세요'
+            # 조향을 부드럽게 (한 주기 최대 STEER_RATE)
+            self._auto_steer = clip(target, self._auto_steer - cfg.STEER_RATE, self._auto_steer + cfg.STEER_RATE)
+            steer = self._auto_steer if go else 0.0
+
+        # ------------------------------------------------------------ 1 m 감속 (LiDAR)
+        slow = ''
+        if speed > 0 and ld_front is not None and ld_front < cfg.SLOW_ZONE_CM:
+            speed = int(speed * cfg.SLOW_ZONE_FACTOR)
+            slow = '전방 %d cm — 감속, 정지 준비' % ld_front
+        elif speed < 0 and ld_rear is not None and ld_rear < cfg.SLOW_ZONE_CM:
+            speed = int(speed * cfg.SLOW_ZONE_FACTOR)
+            slow = '후방 %d cm — 감속, 정지 준비' % ld_rear
+
+        # ------------------------------------------------------------ 정지 조건
         blocked = ''
         if not alive:
             speed = 0
@@ -196,6 +342,8 @@ class Teleop(object):
         elif not override:
             if speed > 0 and front is not None and front < cfg.STOP_DIST:
                 speed, blocked = 0, '전방 장애물'
+                if mode == 'laser':             # 레이저가 벽·물체 위에 있으면 그 앞이 목적지
+                    self.laser.arrived = True
             elif speed < 0 and rear is not None and rear < cfg.REAR_MIN_DIST:
                 speed, blocked = 0, '후방 장애물'
         if 0 < abs(speed) < cfg.MIN_SPEED:      # 너무 느리면 모터가 돌지 않음
@@ -203,36 +351,67 @@ class Teleop(object):
 
         self.hw.drive(speed, clip(steer + cfg.STEER_TRIM, -1.0, 1.0))
 
+        # ------------------------------------------------------------ 영상 (분석 결과 표시)
+        shown = frame
+        if frame is not None and (mode != 'manual' or overlay):
+            label = {'manual': 'MANUAL', 'auto': 'AUTO', 'laser': 'LASER'}[mode]
+            if mode != 'manual':
+                label += ' ' + {'line': 'line', 'lidar': 'lidar-center', 'laser': 'target',
+                                'none': 'straight'}.get(source, '')
+                if not go:
+                    label += ' (ready)'
+            if slow:
+                label += ' | SLOW'
+            shown = draw_overlay(frame, cfg, line=line, laser=self.laser.current(now) if laser else None,
+                                 steer=steer if mode != 'manual' else None, text=label, mode=mode)
         jpg = None
-        if frame is not None:
-            ok, buf = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
+        if shown is not None:
+            ok, buf = cv2.imencode('.jpg', shown, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
             if ok:
                 jpg = buf.tobytes()
         r = lambda v: None if v is None else int(round(v))
         with self._lock:
             if jpg is not None and self._sensors['camera']:   # 그사이 꺼졌으면 버림
                 self._jpeg = jpg
-                self._frame = frame
+                self._frame = shown
                 self._jpeg_id += 1
             self._status = {
                 'sensors': dict(self._sensors), 'lidar_available': self.lidar is not None,
                 'camera': {'fps': None if self._cam_fps is None else round(self._cam_fps, 1),
                            'size': self._cam_size} if on['camera'] else None,
                 'ultra': {'front': r(us_front), 'rear': r(us_rear)} if on['ultrasonic'] else None,
-                # 장애물 정지에 쓸 센서가 켜져 있는지 (전방: 초음파 또는 LiDAR, 후방: 초음파)
-                'guard': {'front': on['ultrasonic'] or on['lidar'], 'rear': on['ultrasonic']},
-                'limits': {'stop': cfg.STOP_DIST, 'slow': cfg.SLOW_DIST,
+                # 장애물 정지에 쓸 센서가 켜져 있는지 (전방: 초음파 또는 LiDAR, 후방: 초음파 또는 LiDAR)
+                'guard': {'front': on['ultrasonic'] or on['lidar'], 'rear': on['ultrasonic'] or on['lidar']},
+                'limits': {'stop': cfg.STOP_DIST, 'slow': cfg.SLOW_DIST, 'zone': cfg.SLOW_ZONE_CM,
                            'rear': cfg.REAR_MIN_DIST, 'max': cfg.ULTRA_MAX},
                 'speed': speed, 'steer': round(steer, 2), 'connected': alive,
-                'front': None if front is None else round(front),
-                'rear': None if rear is None else round(rear),
+                'front': r(front), 'rear': r(rear),
                 'lidar': None if sectors is None else {
-                    'left': sectors.left and round(sectors.left),
-                    'front': sectors.front and round(sectors.front),
-                    'right': sectors.right and round(sectors.right)},
+                    'left': r(sectors.left), 'front': r(ld_front), 'right': r(sectors.right),
+                    'rear': r(ld_rear)},
+                'mode': mode, 'running': go,
+                'assist': {
+                    'source': source, 'state': state, 'slow': slow,
+                    'arrived': mode == 'laser' and self.laser.arrived,
+                    'line': None if line is None else {
+                        'found': self.line.found(), 'offset': round(line.offset, 2),
+                        'confidence': round(line.confidence, 2)},
+                    'laser': self.laser.current(now) if laser is not None else None,
+                    'walls': {'left': r(side[0]), 'right': r(side[1])},
+                },
                 'battery': self._battery, 'blocked': blocked, 'override': override,
                 'max_speed': self.max_speed,
+                'loop_ms': None if self._loop_ms is None else int(round(self._loop_ms)),
+                'gear': self._gear, 'https_port': self.https_port,
             }
+
+
+def _min(a, b):
+    if a is None:
+        return b
+    if b is None:
+        return a
+    return min(a, b)
 
 
 # ---------------------------------------------------------------------- 블루투스 (RFCOMM)
@@ -336,7 +515,9 @@ def serve_link(listener, teleop, name, allow=None):
                     break
                 req = json.loads(line.decode('utf-8'))
                 teleop.command(float(req.get('speed', 0)), float(req.get('steer', 0)),
-                               bool(req.get('override', False)))
+                               bool(req.get('override', False)), req.get('mode', 'manual'),
+                               bool(req.get('overlay', False)), client='bluetooth',
+                               stop=bool(req.get('stop', False)))
                 fid, jpg = teleop.small_jpeg()
                 if jpg is None or fid == req.get('have'):
                     jpg = b''
@@ -358,6 +539,48 @@ def start_link(listener, teleop, name, allow=None):
     t.start()
 
 
+CERT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.cert')
+
+
+def ensure_cert():
+    """자체 서명 인증서 (처음 한 번 openssl 로 만듦). 반환: (cert, key) 또는 None"""
+    cert, key = os.path.join(CERT_DIR, 'teleop.crt'), os.path.join(CERT_DIR, 'teleop.key')
+    if os.path.exists(cert) and os.path.exists(key):
+        return cert, key
+    try:
+        if not os.path.isdir(CERT_DIR):
+            os.makedirs(CERT_DIR)
+        subprocess.check_call(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '3650',
+                               '-subj', '/CN=autocar', '-keyout', key, '-out', cert],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+        os.chmod(key, 0o600)
+        return cert, key
+    except (OSError, subprocess.SubprocessError) as e:
+        print('[teleop] https 인증서를 만들 수 없습니다 (openssl): %s' % e)
+        return None
+
+
+def start_https(port, teleop):
+    """같은 화면을 https 로도 엽니다 (휴대폰 기울기 센서는 https 에서만 허용됨). 반환: 포트 또는 None"""
+    import ssl
+    pair = ensure_cert()
+    if pair is None:
+        return None
+    try:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(*pair)
+        srv = Server(('0.0.0.0', port), make_handler(teleop))
+        # 핸드셰이크는 요청 스레드에서 (느린 기기가 다른 접속을 막지 않도록)
+        srv.socket = ctx.wrap_socket(srv.socket, server_side=True, do_handshake_on_connect=False)
+    except (OSError, ssl.SSLError) as e:
+        print('[teleop] https 를 열 수 없습니다: %s' % e)
+        return None
+    t = threading.Thread(target=srv.serve_forever)
+    t.daemon = True
+    t.start()
+    return port
+
+
 def local_addresses():
     """접속 주소 안내용 [(인터페이스, IPv4)] — wlan0 이 핫스팟, eth0 이 PC 유선."""
     try:
@@ -375,7 +598,13 @@ def local_addresses():
 def main():
     p = argparse.ArgumentParser(description='AutoCar III 원격 조종 (브라우저)')
     p.add_argument('--sim', action='store_true', help='PC 시뮬레이션 (pop 라이브러리 불필요)')
+    p.add_argument('--sim-line', action='store_true', help='시뮬레이션: 가운데 기준선 그리기')
+    p.add_argument('--sim-laser', type=float, metavar='M', help='시뮬레이션: M 미터 앞 바닥에 레이저 점')
+    p.add_argument('--sim-walls', type=float, metavar='M', help='시뮬레이션: 좌우 M 미터에 벽 (LiDAR)')
+    p.add_argument('--sim-obstacle', type=float, metavar='M', help='시뮬레이션: M 미터 앞에 장애물')
     p.add_argument('--port', type=int, default=8080)
+    p.add_argument('--https-port', type=int, default=8443,
+                   help='https 포트 (휴대폰 기울기 센서는 https 에서만 동작). 0 이면 끔')
     p.add_argument('--max-speed', type=int, default=60, help='브라우저에서 낼 수 있는 최대 속도 (0~99)')
     p.add_argument('--lidar', action='store_true',
                    help='시작할 때 LiDAR 를 켬 (꺼져 있어도 화면 스위치로 켤 수 있음)')
@@ -393,7 +622,8 @@ def main():
     cfg.USE_LIDAR = not args.no_lidar_hw     # 연결은 해 두고, 모터는 스위치로 켜고 끔
     if args.sim:
         from hardware import SimCar
-        hw = SimCar(cfg)
+        hw = SimCar(cfg, center_line=args.sim_line, laser_at=args.sim_laser, walls=args.sim_walls,
+                    obstacle_at=args.sim_obstacle)
     else:
         from hardware import RealCar
         hw = RealCar(cfg)
@@ -415,10 +645,15 @@ def main():
     if args.bt_tcp:
         start_link(tcp_listen(args.bt_tcp), teleop, 'TCP')
         print('[teleop] TCP 시험 포트 %d 대기 중' % args.bt_tcp)
+    teleop.sim = args.sim
     server = Server(('0.0.0.0', args.port), make_handler(teleop))
+    if args.https_port:
+        teleop.https_port = start_https(args.https_port, teleop)
     print('[teleop] 브라우저에서 접속하세요 (Ctrl+C 로 종료):')
     for name, ip in local_addresses():
         print('[teleop]   %-6s http://%s:%d' % (name, ip, args.port))
+        if teleop.https_port:
+            print('[teleop]          https://%s:%d   (휴대폰 기울기 조종용)' % (ip, teleop.https_port))
     try:
         server.serve_forever()
     except KeyboardInterrupt:

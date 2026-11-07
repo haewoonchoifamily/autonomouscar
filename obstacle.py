@@ -14,14 +14,15 @@ import numpy as np
 
 
 class LidarSectors(object):
-    __slots__ = ('front', 'obstacle_y', 'left', 'right', 'stamp')
+    __slots__ = ('front', 'obstacle_y', 'left', 'right', 'stamp', 'rear')
 
-    def __init__(self, front, obstacle_y, left, right, stamp):
+    def __init__(self, front, obstacle_y, left, right, stamp, rear=None):
         self.front = front              # cm, 범퍼 기준 주행 통로 거리. 점이 없으면 None
         self.obstacle_y = obstacle_y    # 전방 가까운 장애물 점들의 평균 횡위치 cm (+ 오른쪽)
         self.left = left                # 좌/우 섹터 최소거리 cm
         self.right = right
         self.stamp = stamp
+        self.rear = rear                # cm, 뒤 범퍼 기준 후방 통로 거리
 
 
 def _robust_min(values):
@@ -40,7 +41,9 @@ def analyze_scan(vectors, cfg):
     가장 가까운 점까지의 전방 거리입니다. 부채꼴은 멀어질수록 넓어져서 길옆 물체에도
     멈추게 되기 때문입니다. obstacle_y 는 장애물이 통로의 어느 쪽에 치우쳤는지 알려 줍니다.
     """
-    front, near_y, left, right = [], [], [], []
+    front, near_y, left, right, rear = [], [], [], [], []
+    min_range = getattr(cfg, 'LIDAR_MIN_RANGE_CM', 0)
+    rear_offset = getattr(cfg, 'LIDAR_REAR_OFFSET_CM', 0)
     for deg, dist, quality in vectors:
         if dist <= 0 or quality <= 0:
             continue
@@ -49,9 +52,13 @@ def analyze_scan(vectors, cfg):
         if not cfg.LIDAR_CLOCKWISE:
             a = -a
         r = dist / 10.0                                  # LiDAR 중심 기준 cm
+        if r < min_range:                                # 차체에 맞은 반사
+            continue
         x, y = r * math.cos(math.radians(a)), r * math.sin(math.radians(a))
         if x > 0 and abs(y) <= cfg.LIDAR_CORRIDOR_CM:
             front.append(x - cfg.LIDAR_OFFSET_CM)
+        if x < 0 and abs(y) <= cfg.LIDAR_CORRIDOR_CM:
+            rear.append(-x - rear_offset)
         if x > 0 and x - cfg.LIDAR_OFFSET_CM < 2 * cfg.SLOW_DIST and abs(y) <= 2 * cfg.LIDAR_CORRIDOR_CM:
             near_y.append(y)
         cm = r - cfg.LIDAR_OFFSET_CM
@@ -60,7 +67,8 @@ def analyze_scan(vectors, cfg):
         elif -cfg.LIDAR_SIDE_TO <= a < -cfg.LIDAR_SIDE_FROM:
             left.append(cm)
     obstacle_y = float(np.mean(near_y)) if near_y else None
-    return LidarSectors(_robust_min(front), obstacle_y, _robust_min(left), _robust_min(right), time.time())
+    return LidarSectors(_robust_min(front), obstacle_y, _robust_min(left), _robust_min(right), time.time(),
+                        rear=_robust_min(rear))
 
 
 def scan_points(vectors, cfg, max_points=360):
