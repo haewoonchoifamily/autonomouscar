@@ -29,7 +29,32 @@ calibrate.py    주행 전 점검·보정 도구
 teleop.py       PC 브라우저 원격 조종 (웹 서버, 블루투스 옵션)
 teleop_web.py   원격 조종 화면 (teleop.py·bt_remote.py 공용)
 bt_remote.py    PC 에서 실행: 블루투스로 AutoCar 에 연결해 같은 화면을 띄움
+teleop_boot.sh  AutoCar 부팅 시 teleop.py 자동 실행 (crontab @reboot)
+deploy.ps1      PC 에서 실행: 코드를 LAN 케이블로 AutoCar 에 올리고 teleop 재시작
 ```
+
+## 작업 방식: 코드는 유선으로, 조종은 핫스팟으로
+
+| 할 일 | 연결 | 방법 |
+|---|---|---|
+| 코드 올리기 | PC ↔ AutoCar LAN 케이블 (`192.168.101.101`) | PC 에서 `deploy.ps1` |
+| 원격 조종 | 휴대폰 핫스팟 (AutoCar 의 `wlan0`) | 같은 핫스팟의 휴대폰·PC 브라우저에서 `http://<wlan0 주소>:8080` |
+
+```powershell
+powershell -ExecutionPolicy Bypass -File deploy.ps1
+```
+
+`.py`·`.sh`·`README.md` 를 올리고 `teleop.py` 를 다시 시작한 뒤, 접속 주소(`eth0`, `wlan0`)를 보여 줍니다.
+업로드만 하려면 `-NoRestart` 를 붙입니다.
+
+- AutoCar 는 켜지면 20초 뒤 `teleop.py` 를 자동 실행합니다 (`teleop_boot.sh`, crontab `@reboot`).
+  로그는 `~/autocar_autonomous/teleop.log`, 끄려면 `pkill -f "python3 -u teleop.py"`,
+  자동 실행을 없애려면 `crontab -l | grep -v teleop_boot | crontab -`.
+- `teleop.py` 가 카메라를 잡고 있으므로 `autodrive.py`·`calibrate.py`·Jupyter 를 쓰기 전에는 먼저 끄세요.
+- 핫스팟 주소는 보통 그대로지만 바뀔 수 있습니다. 휴대폰 핫스팟 설정의 '연결된 기기' 나
+  AutoCar 에서 `nmcli -g IP4.ADDRESS device show wlan0` 으로 확인합니다.
+- AutoCar 를 처음 핫스팟에 연결할 때: `sudo nmcli --ask device wifi connect "<핫스팟 이름>"`
+  (자동 연결은 NetworkManager 가 기억합니다)
 
 ## 주행 판단 순서
 

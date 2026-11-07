@@ -301,6 +301,20 @@ def start_link(listener, teleop, name, allow=None):
     t.start()
 
 
+def local_addresses():
+    """접속 주소 안내용 [(인터페이스, IPv4)] — wlan0 이 핫스팟, eth0 이 PC 유선."""
+    try:
+        out = subprocess.check_output(['ip', '-4', '-o', 'addr', 'show', 'up'], timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return [('?', '<AutoCar IP>')]
+    found = []
+    for line in out.decode('utf-8', 'replace').splitlines():
+        parts = line.split()
+        if len(parts) > 3 and parts[1] in ('wlan0', 'eth0'):
+            found.append((parts[1], parts[3].split('/')[0]))
+    return found or [('?', '<AutoCar IP>')]
+
+
 def main():
     p = argparse.ArgumentParser(description='AutoCar III 원격 조종 (브라우저)')
     p.add_argument('--sim', action='store_true', help='PC 시뮬레이션 (pop 라이브러리 불필요)')
@@ -343,7 +357,9 @@ def main():
         start_link(tcp_listen(args.bt_tcp), teleop, 'TCP')
         print('[teleop] TCP 시험 포트 %d 대기 중' % args.bt_tcp)
     server = Server(('0.0.0.0', args.port), make_handler(teleop))
-    print('[teleop] 브라우저에서 http://<AutoCar IP>:%d 에 접속하세요 (Ctrl+C 로 종료)' % args.port)
+    print('[teleop] 브라우저에서 접속하세요 (Ctrl+C 로 종료):')
+    for name, ip in local_addresses():
+        print('[teleop]   %-6s http://%s:%d' % (name, ip, args.port))
     try:
         server.serve_forever()
     except KeyboardInterrupt:
