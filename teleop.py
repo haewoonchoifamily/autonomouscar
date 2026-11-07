@@ -14,7 +14,7 @@ PC 브라우저로 http://<AutoCar IP>:8080 에 접속하면 카메라 영상을
 
 실행 예
   AutoCar 에서     : python3 teleop.py            (브라우저: http://192.168.101.101:8080)
-  LiDAR 도 사용     : python3 teleop.py --lidar
+  LiDAR 켜고 시작   : python3 teleop.py --lidar     (카메라·초음파·LiDAR 는 화면 스위치로도 켜고 끔)
   블루투스도 받기   : python3 teleop.py --bluetooth (PC 에서 python bt_remote.py <AutoCar BT 주소>)
   PC 시뮬레이션    : python teleop.py --sim       (브라우저: http://127.0.0.1:8080)
                      ('localhost' 는 Windows 에서 IPv6 를 먼저 시도해 요청마다 2초씩 늦어짐)
@@ -47,14 +47,21 @@ BT_CHANNEL = 22             # RFCOMM 채널 (bt_remote.py 와 같아야 함, 낮
 class Teleop(object):
     """하드웨어는 이 클래스의 제어 스레드에서만 다룹니다 (HTTP 스레드는 명령만 전달)."""
 
-    def __init__(self, hw, cfg, max_speed):
+    SENSORS = ('camera', 'ultrasonic', 'lidar')
+
+    def __init__(self, hw, cfg, max_speed, lidar_on=False):
         self.hw = hw
         self.cfg = cfg
         self.max_speed = max_speed
         self.lidar = None
-        if cfg.USE_LIDAR and hw.has_lidar():
-            self.lidar = LidarMonitor(hw, cfg)
+        if hw.has_lidar():          # 연결돼 있으면 모니터는 늘 만들어 두고, 켜고 끄기만 함
+            self.lidar = LidarMonitor(hw, cfg, enabled=lidar_on)
             self.lidar.start()
+        # 화면의 스위치로 켜고 끄는 센서
+        self._sensors = {'camera': True, 'ultrasonic': True, 'lidar': self.lidar is not None and lidar_on}
+        self._cam_fps = None
+        self._t_frame = None
+        self._cam_size = None
 
         self._lock = threading.Lock()
         self._speed = 0             # 요청 속도 -max~max (음수=후진)
@@ -101,6 +108,39 @@ class Teleop(object):
         with self._lock:
             return dict(self._status)
 
+    def set_sensors(self, changes):
+        """{'camera': bool, 'ultrasonic': bool, 'lidar': bool} 중 바꿀 것만."""
+        with self._lock:
+            for name, on in changes.items():
+                if name not in self.SENSORS:
+                    continue
+                if name == 'lidar':
+                    if self.lidar is None:
+                        on = False              # 연결 안 된 LiDAR 는 켤 수 없음
+                    else:
+                        self.lidar.set_enabled(on)
+                if name == 'camera' and not on:
+                    self._jpeg, self._frame = None, None
+                    self._cam_fps = self._t_frame = None
+                self._sensors[name] = bool(on)
+                print('[teleop] %s %s' % (name, '켬' if on else '끔'))
+            if self._status:            # 다음 제어 주기 전에도 응답에 바뀐 값이 보이도록
+                s = self._sensors
+                self._status['sensors'] = dict(s)
+                self._status['guard'] = {'front': s['ultrasonic'] or s['lidar'], 'rear': s['ultrasonic']}
+
+    def lidar_view(self):
+        """LiDAR 화면용: 점 [(각도°, cm)], 섹터 거리, 초당 스캔 수"""
+        if self.lidar is None or not self.lidar.enabled:
+            return {'on': False, 'available': self.lidar is not None, 'points': []}
+        points, hz = self.lidar.view()
+        s = self.lidar.snapshot()
+        r = lambda v: None if v is None else int(round(v))
+        return {'on': True, 'available': True, 'points': points,
+                'hz': None if hz is None else round(hz, 1),
+                'front': r(s.front) if s else None, 'left': r(s.left) if s else None,
+                'right': r(s.right) if s else None, 'offset_cm': self.cfg.LIDAR_OFFSET_CM}
+
     # ---------------------------------------------------------------- 제어 스레드
     def start(self):
         self._thread.start()
@@ -129,12 +169,20 @@ class Teleop(object):
         with self._lock:
             speed, steer, override = self._speed, self._steer, self._override
             alive = now - self._last_cmd < DEADMAN_SEC
+            on = dict(self._sensors)
 
-        frame = self.hw.frame()
-        front, rear = self.hw.ultrasonic()
-        sectors = self.lidar.snapshot() if self.lidar is not None else None
+        frame = self.hw.frame() if on['camera'] else None
+        us_front, us_rear = self.hw.ultrasonic() if on['ultrasonic'] else (None, None)
+        sectors = self.lidar.snapshot() if (self.lidar is not None and on['lidar']) else None
+        front, rear = us_front, us_rear
         if sectors is not None and sectors.front is not None:
             front = sectors.front if front is None else min(front, sectors.front)
+        if frame is not None:
+            if self._t_frame is not None:
+                fps = 1.0 / max(1e-3, now - self._t_frame)
+                self._cam_fps = fps if self._cam_fps is None else 0.9 * self._cam_fps + 0.1 * fps
+            self._t_frame = now
+            self._cam_size = '%dx%d' % (frame.shape[1], frame.shape[0])
 
         if now - self._t_aux > cfg.AUX_SENSOR_PERIOD:
             self._t_aux = now
@@ -160,12 +208,21 @@ class Teleop(object):
             ok, buf = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
             if ok:
                 jpg = buf.tobytes()
+        r = lambda v: None if v is None else int(round(v))
         with self._lock:
-            if jpg is not None:
+            if jpg is not None and self._sensors['camera']:   # 그사이 꺼졌으면 버림
                 self._jpeg = jpg
                 self._frame = frame
                 self._jpeg_id += 1
             self._status = {
+                'sensors': dict(self._sensors), 'lidar_available': self.lidar is not None,
+                'camera': {'fps': None if self._cam_fps is None else round(self._cam_fps, 1),
+                           'size': self._cam_size} if on['camera'] else None,
+                'ultra': {'front': r(us_front), 'rear': r(us_rear)} if on['ultrasonic'] else None,
+                # 장애물 정지에 쓸 센서가 켜져 있는지 (전방: 초음파 또는 LiDAR, 후방: 초음파)
+                'guard': {'front': on['ultrasonic'] or on['lidar'], 'rear': on['ultrasonic']},
+                'limits': {'stop': cfg.STOP_DIST, 'slow': cfg.SLOW_DIST,
+                           'rear': cfg.REAR_MIN_DIST, 'max': cfg.ULTRA_MAX},
                 'speed': speed, 'steer': round(steer, 2), 'connected': alive,
                 'front': None if front is None else round(front),
                 'rear': None if rear is None else round(rear),
@@ -320,7 +377,9 @@ def main():
     p.add_argument('--sim', action='store_true', help='PC 시뮬레이션 (pop 라이브러리 불필요)')
     p.add_argument('--port', type=int, default=8080)
     p.add_argument('--max-speed', type=int, default=60, help='브라우저에서 낼 수 있는 최대 속도 (0~99)')
-    p.add_argument('--lidar', action='store_true', help='LiDAR 도 전방 장애물 판단에 사용')
+    p.add_argument('--lidar', action='store_true',
+                   help='시작할 때 LiDAR 를 켬 (꺼져 있어도 화면 스위치로 켤 수 있음)')
+    p.add_argument('--no-lidar-hw', action='store_true', help='LiDAR 를 아예 연결하지 않음')
     p.add_argument('--bluetooth', action='store_true',
                    help='블루투스(RFCOMM)로도 조종 받기 (PC 에서 bt_remote.py 실행)')
     p.add_argument('--bt-channel', type=int, default=BT_CHANNEL, help='RFCOMM 채널 (기본 %d)' % BT_CHANNEL)
@@ -331,7 +390,7 @@ def main():
     args = p.parse_args()
 
     cfg = Config()
-    cfg.USE_LIDAR = args.lidar
+    cfg.USE_LIDAR = not args.no_lidar_hw     # 연결은 해 두고, 모터는 스위치로 켜고 끔
     if args.sim:
         from hardware import SimCar
         hw = SimCar(cfg)
@@ -339,7 +398,7 @@ def main():
         from hardware import RealCar
         hw = RealCar(cfg)
 
-    teleop = Teleop(hw, cfg, max_speed=int(clip(args.max_speed, cfg.MIN_SPEED, 99)))
+    teleop = Teleop(hw, cfg, max_speed=int(clip(args.max_speed, cfg.MIN_SPEED, 99)), lidar_on=args.lidar)
     teleop.start()
     if args.bluetooth or args.bt_pair:
         try:

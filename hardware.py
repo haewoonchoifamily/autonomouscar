@@ -69,6 +69,13 @@ class RealCar(object):
     def has_lidar(self):
         return self.lidar is not None
 
+    def lidar_motor(self, on):
+        if self.lidar is not None:
+            if on:
+                self.lidar.startMotor()
+            else:
+                self.lidar.stopMotor()
+
     def yaw(self):
         try:
             return float(self.car.getEuler('yaw'))
@@ -233,6 +240,9 @@ class SimCar(object):
 
     def has_lidar(self):
         return self.cfg.USE_LIDAR
+
+    def lidar_motor(self, on):
+        pass
 
     def lidar_scan(self):
         if not self.cfg.USE_LIDAR:

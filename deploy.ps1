@@ -2,6 +2,7 @@
 #
 #   powershell -ExecutionPolicy Bypass -File deploy.ps1            # 업로드 + teleop 재시작
 #   powershell -ExecutionPolicy Bypass -File deploy.ps1 -NoRestart # 업로드만
+#   powershell -ExecutionPolicy Bypass -File deploy.ps1 -CarHost 10.159.212.206   # 같은 핫스팟(Wi-Fi)으로
 #
 # 업로드는 유선(192.168.101.101), 조종은 같은 핫스팟의 휴대폰·PC 브라우저에서 합니다.
 # 처음 한 번 SSH 키 등록이 필요합니다 (README 'AutoCar에 코드 올리기' 참고).
@@ -16,8 +17,8 @@ $target = "$User@$CarHost"
 
 Write-Host "[deploy] $CarHost 연결 확인..."
 $probe = New-Object Net.Sockets.TcpClient
-if (-not $probe.ConnectAsync($CarHost, 22).Wait(3000)) {
-    Write-Host "[deploy] AutoCar($CarHost)에 연결할 수 없습니다. LAN 케이블과 전원을 확인하세요." -ForegroundColor Red
+if (-not $probe.ConnectAsync($CarHost, 22).Wait(10000)) {     # 핫스팟(Wi-Fi)은 응답이 느릴 수 있음
+    Write-Host "[deploy] AutoCar($CarHost)에 연결할 수 없습니다. LAN 케이블(또는 같은 핫스팟 연결)과 전원을 확인하세요." -ForegroundColor Red
     exit 1
 }
 $probe.Close()

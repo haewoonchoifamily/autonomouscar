@@ -63,35 +63,97 @@ def analyze_scan(vectors, cfg):
     return LidarSectors(_robust_min(front), obstacle_y, _robust_min(left), _robust_min(right), time.time())
 
 
+def scan_points(vectors, cfg, max_points=360):
+    """화면 표시용 [(각도°, cm)] — 각도는 -180~180, + 가 오른쪽, 0 이 정면 (LiDAR 중심 기준)."""
+    pts = []
+    for deg, dist, quality in vectors:
+        if dist <= 0 or quality <= 0:
+            continue
+        a = ((deg + 180.0) % 360.0) - 180.0
+        if not cfg.LIDAR_CLOCKWISE:
+            a = -a
+        pts.append((round(a, 1), int(round(dist / 10.0))))
+    step = max(1, len(pts) // max_points)
+    return pts[::step]
+
+
 class LidarMonitor(threading.Thread):
-    def __init__(self, hw, cfg):
+    """
+    별도 스레드에서 스캔을 계속 읽습니다. set_enabled(False) 면 모터를 멈추고 쉽니다.
+    모터 켜기/끄기도 이 스레드에서만 하므로 getVectors() 도중에 모터가 멈추는 일이 없습니다.
+    """
+
+    def __init__(self, hw, cfg, enabled=True):
         threading.Thread.__init__(self)
         self.daemon = True
         self.hw = hw
         self.cfg = cfg
         self._lock = threading.Lock()
         self._latest = None
+        self._points = []
+        self._hz = None
+        self._t_scan = None
         self._running = True
+        self._enabled = enabled
+        self._motor_on = True           # RealCar 는 생성할 때 모터를 켬
+
+    def set_enabled(self, on):
+        self._enabled = bool(on)
+
+    @property
+    def enabled(self):
+        return self._enabled
 
     def run(self):
         while self._running:
+            if not self._enabled:
+                if self._motor_on:
+                    self._set_motor(False)
+                    with self._lock:
+                        self._latest, self._points, self._hz, self._t_scan = None, [], None, None
+                time.sleep(0.1)
+                continue
+            if not self._motor_on:
+                self._set_motor(True)
+                time.sleep(1.0)         # 회전이 안정될 때까지
             try:
                 vectors = self.hw.lidar_scan()
                 if vectors:
                     sectors = analyze_scan(vectors, self.cfg)
+                    points = scan_points(vectors, self.cfg)
+                    now = time.time()
                     with self._lock:
+                        if self._t_scan is not None:
+                            hz = 1.0 / max(1e-3, now - self._t_scan)
+                            self._hz = hz if self._hz is None else 0.8 * self._hz + 0.2 * hz
+                        self._t_scan = now
                         self._latest = sectors
+                        self._points = points
             except Exception as e:
                 print('[lidar] 스캔 오류: %s' % e)
                 time.sleep(0.2)
+        if self._motor_on:
+            self._set_motor(False)
+
+    def _set_motor(self, on):
+        try:
+            self.hw.lidar_motor(on)
+        except Exception as e:
+            print('[lidar] 모터 %s 실패: %s' % ('켜기' if on else '끄기', e))
+        self._motor_on = on
 
     def snapshot(self):
-        """최근 스캔 결과. 오래되었거나 없으면 None"""
+        """최근 스캔 결과. 꺼져 있거나 오래되었거나 없으면 None"""
         with self._lock:
             s = self._latest
-        if s is None or time.time() - s.stamp > self.cfg.LIDAR_STALE_SEC:
+        if not self._enabled or s is None or time.time() - s.stamp > self.cfg.LIDAR_STALE_SEC:
             return None
         return s
+
+    def view(self):
+        """화면 표시용 (점 목록, 초당 스캔 수)"""
+        with self._lock:
+            return list(self._points), self._hz
 
     def stop(self):
         self._running = False
