@@ -26,6 +26,7 @@ signs.py        YOLO 탐지 결과 → 교통 규칙
 controller.py   조향 PID, 속도 결정, yaw 방향 유지
 hardware.py     실제 차량(pop) / PC 시뮬레이터
 calibrate.py    주행 전 점검·보정 도구
+teleop.py       PC 브라우저 원격 조종 (웹 서버)
 ```
 
 ## 주행 판단 순서
@@ -75,6 +76,23 @@ python3 autodrive.py --show
 - `Track_Model.h5`(매뉴얼 10장에서 학습)가 같은 폴더에 있으면 OpenCV 대신 자동으로 사용합니다.
 - `tensorrt_demos/yolo/yolov4-tiny-custom.trt`(매뉴얼 11장)가 있으면 표지판 인식이 켜집니다.
   클래스 순서는 매뉴얼의 `obj.names`(person, deer, lightstop, … signstop)와 같아야 합니다.
+
+## PC에서 직접 운전 (원격 조종)
+
+AutoCar 에서 실행하면 웹 서버가 열리고, PC 브라우저에서 카메라 영상을 보며 운전할 수 있습니다.
+
+```bash
+python3 teleop.py            # LiDAR 도 쓰려면 --lidar, 최고 속도 제한은 --max-speed 50
+```
+
+PC 브라우저에서 `http://192.168.101.101:8080` 에 접속합니다 (AutoCar IP 가 다르면 그 주소).
+
+- 조작: `↑`/`W` 전진, `↓`/`S` 후진, `←`/`A`·`→`/`D` 조향, `Space` 정지. 휴대폰에서는 화면 버튼을 누르고 있습니다.
+- 키를 누르고 있는 동안만 움직입니다. 브라우저 창을 벗어나거나 연결이 0.5초 끊기면 자동으로 멈춥니다.
+- 전방 25cm(`STOP_DIST`) 안에 장애물이 있으면 전진, 후방 25cm(`REAR_MIN_DIST`) 안이면 후진이 막힙니다.
+  화면의 '장애물 정지 끄기' 로 해제할 수 있지만 충돌에 주의하세요.
+- `autodrive.py` 나 Jupyter 노트북이 카메라를 쓰고 있으면 먼저 종료하세요.
+- PC 시뮬레이션: `python teleop.py --sim` 후 `http://127.0.0.1:8080`
 
 ## PC에서 시뮬레이션
 
