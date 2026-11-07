@@ -62,6 +62,7 @@ class Config(object):
     ULTRA_MAX = 180
 
     USE_LIDAR = True            # LiDAR(옵션)가 없으면 자동으로 초음파만 사용
+    LIDAR_PORT = '/dev/ttyUSB0' # pop.LiDAR.Rplidar 기본 포트
     LIDAR_OFFSET_CM = 24        # 매뉴얼 12장: LiDAR 값에서 24cm 를 빼서 범퍼 기준 거리로 환산
     LIDAR_CLOCKWISE = True      # RPLIDAR 는 시계방향으로 각도 증가 (90° = 오른쪽)
     LIDAR_FRONT_HALF = 30       # 전방 섹터: ±30° (매뉴얼 센서 퓨전 예제). 좌/우 판단용

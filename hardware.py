@@ -9,6 +9,7 @@ SimCar  : PC 에서 pop 없이 로직을 시험하기 위한 간단한 시뮬레
 두 클래스는 같은 메서드를 제공하므로 autodrive.py 는 어느 쪽이든 그대로 사용합니다.
 """
 import math
+import os
 import time
 
 import cv2
@@ -30,14 +31,18 @@ class RealCar(object):
         self.cam = Camera(cfg.CAM_W, cfg.CAM_H)
         self.lidar = None
         if cfg.USE_LIDAR:
-            try:
-                from pop import LiDAR
-                lidar = LiDAR.Rplidar()
-                lidar.connect()
-                lidar.startMotor()
-                self.lidar = lidar
-            except Exception as e:      # LiDAR 는 옵션 부품
-                print('[hw] LiDAR 를 사용할 수 없습니다 -> 초음파만 사용: %s' % e)
+            # pop 의 LiDAR 라이브러리는 포트를 열 수 없으면 예외 대신 프로세스를 죽이므로 먼저 확인
+            if not os.access(cfg.LIDAR_PORT, os.R_OK | os.W_OK):
+                print('[hw] %s 에 접근할 수 없습니다 -> 초음파만 사용 '
+                      '(README 의 LiDAR 권한 설정 참고)' % cfg.LIDAR_PORT)
+            else:
+                try:
+                    from pop import LiDAR
+                    lidar = LiDAR.Rplidar(cfg.LIDAR_PORT)   # 생성자에서 connect 까지 수행
+                    lidar.startMotor()
+                    self.lidar = lidar
+                except Exception as e:      # LiDAR 는 옵션 부품
+                    print('[hw] LiDAR 를 사용할 수 없습니다 -> 초음파만 사용: %s' % e)
         self._lamp = None
 
     # ---------------------------------------------------------------- 센서
@@ -58,7 +63,8 @@ class RealCar(object):
         """[(각도°, 거리mm, 품질), ...] 1회전 분량. LiDAR 가 없으면 None"""
         if self.lidar is None:
             return None
-        return self.lidar.getVectors()
+        # pop 은 numpy 배열을 돌려주므로 'if vectors:' 판정이 가능한 리스트로 바꿈
+        return [tuple(v) for v in self.lidar.getVectors()]
 
     def has_lidar(self):
         return self.lidar is not None

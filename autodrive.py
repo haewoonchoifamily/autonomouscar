@@ -21,6 +21,7 @@ YOLO 객체 탐지(옵션)를 종합해 주행합니다.
 """
 import argparse
 import os
+import sys
 import time
 
 import cv2
@@ -334,3 +335,5 @@ def main():
 
 if __name__ == '__main__':
     main()
+    sys.stdout.flush()
+    os._exit(0)     # pop 의 카메라/CAN 스레드가 남아 프로세스가 끝나지 않으므로 강제 종료

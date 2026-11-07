@@ -9,6 +9,8 @@
 결과로 나온 값을 config.py 에 적어 넣으면 됩니다.
 """
 import argparse
+import os
+import sys
 import time
 
 import cv2
@@ -116,3 +118,5 @@ def main():
 
 if __name__ == '__main__':
     main()
+    sys.stdout.flush()
+    os._exit(0)     # pop 의 카메라/CAN 스레드가 남아 프로세스가 끝나지 않으므로 강제 종료

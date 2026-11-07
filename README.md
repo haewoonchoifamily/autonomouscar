@@ -87,6 +87,17 @@ python autodrive.py --sim --duration 30 --obstacle 4 --show
 `--obstacle 4`는 4m 지점 차선 위에 장애물을 놓습니다. 끝나면 주행거리·최대 차선 이탈·충돌 여부가 출력됩니다.
 시뮬레이터는 판단 로직 점검용의 단순한 모델이라, 실제 차량에서는 반드시 `config.py` 값을 다시 맞춰야 합니다.
 
+## LiDAR 권한 설정 (한 번만)
+
+`/dev/ttyUSB0`(RPLIDAR)가 root 전용이면 pop 의 LiDAR 라이브러리가 예외 없이 프로세스를 종료시킵니다.
+그래서 코드는 접근 권한이 없으면 LiDAR 를 건너뛰고 초음파만 사용합니다.
+LiDAR 를 쓰려면 AutoCar 에서 한 번 실행하세요 (재부팅 후에도 유지):
+
+```bash
+echo 'KERNEL=="ttyUSB*", MODE="0666"' | sudo tee /etc/udev/rules.d/99-rplidar.rules
+sudo udevadm control --reload-rules && sudo udevadm trigger
+```
+
 ## 실차에서 꼭 확인할 것
 
 - **LiDAR 각도 방향**: `calibrate.py`를 실행하고 차 오른쪽에 손을 대 보세요. "우" 값이 줄지 않으면 `LIDAR_CLOCKWISE = False`
