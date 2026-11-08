@@ -10,6 +10,8 @@ TrackModelFollower : 매뉴얼 10장에서 학습한 Track_Model.h5 (AI.Track_Fo
   heading    : 차선이 기울어진 정도 (+ 이면 앞쪽 차선이 오른쪽으로 휨)
   confidence : 0~1, 차선을 찾은 정도
 """
+import os
+
 import cv2
 import numpy as np
 
@@ -146,20 +148,27 @@ class LaneDetector(object):
 
 
 class TrackModelFollower(object):
-    """매뉴얼 10장: 학습한 트랙 모델이 목표점 x(0~1)를 예측 -> steer = (x - 0.5) * 2"""
+    """
+    매뉴얼 10장: pop.AI.Track_Follow (TensorFlow) 로 학습한 모델이 300x300 영상 전체에서
+    목표점 (x, y) 를 예측합니다. x 는 이미 -1(왼쪽)~1(오른쪽) 이라 그대로 조향 오프셋으로 씁니다.
+    """
 
-    def __init__(self, cfg, cam):
+    def __init__(self, cfg, cam, model_path=None):
         from pop import AI
         self.cfg = cfg
-        self.tf = AI.Track_Follow_TF(cam)
-        self.tf.load_model(cfg.TRACK_MODEL)
+        self.tf = AI.Track_Follow(cam)
+        path = model_path or cfg.TRACK_MODEL
+        if not os.path.exists(path):
+            raise IOError('%s 가 없습니다' % path)
+        self.tf.load_model(path)
+        if self.tf.model is None:
+            raise RuntimeError('모델을 불러오지 못했습니다: %s' % path)
 
     def process(self, frame):
-        c = self.cfg
-        ret = self.tf.run(frame[c.ROI_TOP:c.ROI_BOTTOM, :])
+        ret = self.tf.run(frame)
         if ret is None:
             return LaneResult(confidence=0.0)
-        return LaneResult(offset=float(np.clip((ret['x'] - 0.5) * 2, -1, 1)), confidence=1.0)
+        return LaneResult(offset=float(np.clip(ret['x'], -1, 1)), confidence=1.0)
 
     def draw(self, frame, result):
         out = frame.copy()

@@ -15,4 +15,4 @@ else
     sleep 20                                     # 카메라(nvargus)·CAN·Wi-Fi 가 준비될 때까지 대기
     pgrep -f "python3 -u teleop.py" > /dev/null && exit 0
 fi
-exec python3 -u teleop.py > teleop.log 2>&1 < /dev/null
+exec python3 -u teleop.py --max-speed 99 > teleop.log 2>&1 < /dev/null

@@ -40,6 +40,59 @@ class SteeringPID(object):
         return out
 
 
+class PID(object):
+    """
+    보조 주행 조향 PID. 오차 e(-1~1, + 면 목표가 오른쪽) -> 조향(-out_limit~out_limit).
+    - 적분: ±i_limit 로 제한, 출력이 한계에 걸린 채 같은 방향으로 더 쌓이면 적분하지 않음 (와인드업 방지)
+    - 미분: 오차가 새 값으로 바뀔 때만 계산 (카메라 20fps·LiDAR 10Hz 라 제어 주기마다 같은 값이 반복됨),
+            잡음을 줄이려고 저역통과 (d_alpha)
+    """
+
+    def __init__(self, kp, ki, kd, out_limit=1.0, i_limit=0.5, d_alpha=0.4):
+        self.kp, self.ki, self.kd = kp, ki, kd
+        self.out_limit = out_limit
+        self.i_limit = i_limit
+        self.d_alpha = d_alpha
+        self.reset()
+
+    def set_gains(self, kp, ki, kd):
+        self.kp, self.ki, self.kd = kp, ki, kd
+
+    def gains(self):
+        return [self.kp, self.ki, self.kd]
+
+    def reset(self):
+        self.integral = 0.0
+        self.deriv = 0.0
+        self.prev_err = None
+        self.t_err = None       # 오차가 마지막으로 바뀐 시각
+        self.t_prev = None      # 마지막 update 시각
+        self.terms = (0.0, 0.0, 0.0)
+
+    def update(self, err, now):
+        dt = 0.0 if self.t_prev is None else max(0.0, min(0.5, now - self.t_prev))
+        self.t_prev = now
+        if self.prev_err is None:
+            self.prev_err, self.t_err = err, now
+        elif err != self.prev_err:
+            span = max(1e-3, now - self.t_err)
+            raw = (err - self.prev_err) / span
+            self.deriv = self.d_alpha * raw + (1 - self.d_alpha) * self.deriv
+            self.prev_err, self.t_err = err, now
+        elif now - self.t_err > 0.3:        # 오래 안 바뀌면 미분은 0 으로
+            self.deriv *= 0.5
+        old_i = self.integral
+        self.integral = clip(self.integral + err * dt, -self.i_limit, self.i_limit)
+        p, i, d = self.kp * err, self.ki * self.integral, self.kd * self.deriv
+        raw_out = p + i + d
+        if abs(raw_out) > self.out_limit and raw_out * err > 0:   # 포화 중에는 적분을 더하지 않음
+            self.integral = old_i
+            i = self.ki * self.integral
+            raw_out = p + i + d
+        self.terms = (p, i, d)
+        return clip(raw_out, -self.out_limit, self.out_limit)
+
+
 class HeadingHold(object):
     """차선을 잃었을 때, 마지막으로 차선을 잘 따라가던 순간의 yaw 를 유지"""
 

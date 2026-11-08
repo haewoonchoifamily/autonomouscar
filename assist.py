@@ -181,6 +181,19 @@ def center_steer(points, cfg):
     return None, left, right
 
 
+def center_error(points, cfg):
+    """LiDAR 가운데 유지 오차 (-1~1, + 면 오른쪽으로 가야 함) 또는 None, 그리고 좌·우 거리."""
+    left, right = side_distances(points, cfg)
+    near = lambda d, lim: d is not None and d < lim
+    if near(left, cfg.CENTER_RANGE_CM) and near(right, cfg.CENTER_RANGE_CM):
+        return (right - left) / float(right + left), left, right
+    if near(left, cfg.CENTER_WALL_CM):
+        return 1 - left / float(cfg.CENTER_WALL_CM), left, right
+    if near(right, cfg.CENTER_WALL_CM):
+        return -(1 - right / float(cfg.CENTER_WALL_CM)), left, right
+    return None, left, right
+
+
 # ---------------------------------------------------------------------- 영상 표시
 def draw_overlay(frame, cfg, line=None, laser=None, steer=None, text=None, mode=None):
     out = frame.copy()

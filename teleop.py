@@ -32,10 +32,12 @@ import time
 
 import cv2
 
-from assist import LaserDetector, LineFollower, center_steer, draw_overlay
+from ai_drive import AiSteer, track_model_spec
+from assist import LaserDetector, LineFollower, center_error, draw_overlay
 from config import Config
-from controller import clip
+from controller import PID, clip
 from obstacle import LidarMonitor
+from scene import Scene
 from teleop_web import Server, make_handler
 
 DEADMAN_SEC = 0.5           # 이 시간 동안 명령이 없으면 정지
@@ -54,9 +56,10 @@ class Teleop(object):
     # manual : 키보드/버튼으로 직접 운전
     # auto   : 가운데 기준선이 보이면 따라가고, 안 보이면 LiDAR 로 통로 가운데를 유지
     # laser  : 532nm 레이저 점이 가리키는 곳까지 가서 멈춤
-    MODES = ('manual', 'auto', 'laser')
+    # ai     : 학습한 트랙 모델(Track_Model.h5)이 영상에서 조향을 예측 (일반 '자동 주행' 은 규칙 기반 OpenCV)
+    MODES = ('manual', 'auto', 'laser', 'ai')
 
-    def __init__(self, hw, cfg, max_speed, lidar_on=False):
+    def __init__(self, hw, cfg, max_speed, lidar_on=False, ai=None):
         self.hw = hw
         self.cfg = cfg
         self.max_speed = max_speed
@@ -79,6 +82,18 @@ class Teleop(object):
         self._last_cmd = 0.0
         self.line = LineFollower(cfg)
         self.laser = LaserDetector(cfg)
+        self.ai = ai if ai is not None else AiSteer(cfg, None, 'Track_Model.h5')
+        self.scene = Scene(cfg)
+        # 보조 주행 조향 PID (오차의 출처마다 하나씩)
+        gains = dict((k, list(v)) for k, v in cfg.PID_GAINS.items())
+        gains.update(load_pid_gains())
+        self.pids = dict((k, PID(*gains[k], out_limit=(cfg.CENTER_STEER_MAX if k == 'lidar' else 1.0),
+                                 i_limit=cfg.PID_I_LIMIT, d_alpha=cfg.PID_D_ALPHA)) for k in cfg.PID_GAINS)
+        self._pid_src = None
+        self._pid_info = None
+        self._scene = None
+        self._dir = 1               # 마지막으로 움직인 방향 (멈춰 있을 때 경로를 이쪽으로 그림)
+        self._n_step = 0
         self._go_prev = False
         self._auto_steer = 0.0
         self._loop_ms = None
@@ -130,6 +145,8 @@ class Teleop(object):
             self._mode = mode if mode in self.MODES else 'manual'
             self._overlay = bool(overlay)
             self._last_cmd = now
+        if self._mode == 'ai':
+            self.ai.request()                   # 처음이면 모델을 백그라운드에서 불러오기 시작
         return True
 
     def jpeg(self):
@@ -152,6 +169,23 @@ class Teleop(object):
     def status(self):
         with self._lock:
             return dict(self._status)
+
+    def set_pid(self, source, kp, ki, kd):
+        """웹 화면에서 PID 게인 변경 (다음 제어 주기부터 적용, pid_gains.json 에 저장)."""
+        if source not in self.pids:
+            return False
+        vals = [float(clip(v, 0.0, 10.0)) for v in (kp, ki, kd)]
+        with self._lock:
+            self.pids[source].set_gains(*vals)
+            self.pids[source].reset()
+            gains = dict((k, p.gains()) for k, p in self.pids.items())
+        save_pid_gains(gains)
+        print('[teleop] PID %s = Kp %.3f Ki %.3f Kd %.3f' % (source, vals[0], vals[1], vals[2]))
+        return True
+
+    def pid_gains(self):
+        with self._lock:
+            return dict((k, p.gains()) for k, p in self.pids.items())
 
     def set_gear(self, gear, client=None):
         """P: 주차 (모든 주행 명령 무시), D: 주행. P 는 누구나, 언제든 걸 수 있음."""
@@ -283,6 +317,8 @@ class Teleop(object):
             line = self.line.process(frame)
         if frame is not None and (mode == 'laser' or overlay):
             laser = self.laser.process(frame, now)
+        if frame is not None and mode == 'ai':
+            self.ai.submit(frame)               # 추론은 별도 스레드 (이 루프를 늦추지 않음)
 
         # ------------------------------------------------------------ 보조 주행
         go = mode != 'manual' and speed > 0 and alive
@@ -290,20 +326,41 @@ class Teleop(object):
             self.laser.reset()
             laser = None
             self._auto_steer = steer = 0.0
+            for p in self.pids.values():
+                p.reset()
+            self._pid_src = None
         self._go_prev = go
         source, state, side = 'manual', '', (None, None)
         if mode != 'manual':
-            target = 0.0
+            err = ff = None                     # PID 오차와 앞먹임(기준선 기울기)
             if mode == 'auto':
-                c_steer, l_wall, r_wall = center_steer(points, cfg) if points else (None, None, None)
+                c_err, l_wall, r_wall = center_error(points, cfg) if points else (None, None, None)
                 side = (l_wall, r_wall)
                 if line is not None and self.line.found():
-                    target, source, state = self.line.steer(), 'line', '기준선 따라가는 중'
-                elif c_steer is not None:
-                    target, source, state = c_steer, 'lidar', 'LiDAR 로 통로 가운데 유지'
+                    r_line = self.line.result
+                    err, ff = r_line.offset, cfg.K_HEADING * r_line.heading
+                    source, state = 'line', '기준선 따라가는 중'
+                elif c_err is not None:
+                    err, source, state = c_err, 'lidar', 'LiDAR 로 통로 가운데 유지'
                 else:
                     source = 'none'
                     state = '기준선·벽 없음 — 직진' if (frame is not None or lidar_on) else '카메라·LiDAR 꺼짐 — 직진'
+            elif mode == 'ai':
+                source = 'ai'
+                ai_state = self.ai.state()
+                ai_off = self.ai.offset(now)
+                if frame is None:
+                    speed, state = 0, '카메라가 꺼져 있어 AI 모델이 볼 수 없음'
+                elif ai_state == 'missing':
+                    speed, state = 0, 'AI 모델 파일이 없음 (%s)' % self.ai.name
+                elif ai_state in ('idle', 'loading'):
+                    speed, state = 0, 'AI 모델 불러오는 중… (처음 한 번, 수십 초)'
+                elif ai_state == 'error':
+                    speed, state = 0, 'AI 모델 오류 — 다시 고르면 재시도'
+                elif ai_off is None:
+                    speed, state = 0, 'AI 예측 기다리는 중'
+                else:
+                    err, state = ai_off, 'AI 모델로 주행 중'
             else:   # laser
                 source = 'laser'
                 if frame is None:
@@ -311,7 +368,7 @@ class Teleop(object):
                 elif self.laser.arrived:
                     speed, state = 0, '레이저 지점 도착'
                 elif laser is not None:
-                    target = self.laser.steer()
+                    err = self.laser.last[0]
                     if laser['y'] >= cfg.LASER_NEAR_Y:
                         speed = int(speed * cfg.LASER_NEAR_FACTOR)
                     state = '레이저 점으로 가는 중'
@@ -320,6 +377,24 @@ class Teleop(object):
             if not go:
                 speed = 0
                 state = state if (mode == 'laser' and self.laser.arrived) else '대기 — 출발을 누르세요'
+
+            # ---- PID 조향 (출처가 바뀌면 그 PID 를 새로 시작)
+            target = 0.0
+            if go and err is not None and source in self.pids:
+                pid = self.pids[source]
+                if source != self._pid_src:
+                    pid.reset()
+                    self._pid_src = source
+                with self._lock:
+                    out = pid.update(clip(err, -1.0, 1.0), now)
+                target = clip(out + (ff or 0.0), -1.0, 1.0)
+                pp, ii, dd = pid.terms
+                self._pid_info = {'source': source, 'err': round(err, 3), 'p': round(pp, 3),
+                                  'i': round(ii, 3), 'd': round(dd, 3), 'ff': round(ff or 0.0, 3),
+                                  'out': round(target, 3)}
+            else:
+                self._pid_src = None
+                self._pid_info = None
             # 조향을 부드럽게 (한 주기 최대 STEER_RATE)
             self._auto_steer = clip(target, self._auto_steer - cfg.STEER_RATE, self._auto_steer + cfg.STEER_RATE)
             steer = self._auto_steer if go else 0.0
@@ -351,19 +426,32 @@ class Teleop(object):
 
         self.hw.drive(speed, clip(steer + cfg.STEER_TRIM, -1.0, 1.0))
 
+        # ------------------------------------------------------------ 주행 화면 (예상 경로·장애물, 10Hz)
+        want = speed if speed != 0 else (self._speed if gear == 'D' and alive else 0)
+        if want != 0:
+            self._dir = 1 if want > 0 else -1
+        self._n_step += 1
+        if self._n_step % 2 == 0 or self._scene is None:
+            self._scene = self.scene.build(steer, speed, self._dir, points if sectors is not None else [],
+                                           us_front, us_rear, gear)
+
         # ------------------------------------------------------------ 영상 (분석 결과 표시)
         shown = frame
         if frame is not None and (mode != 'manual' or overlay):
-            label = {'manual': 'MANUAL', 'auto': 'AUTO', 'laser': 'LASER'}[mode]
+            label = {'manual': 'MANUAL', 'auto': 'AUTO', 'laser': 'LASER', 'ai': 'AI'}[mode]
             if mode != 'manual':
                 label += ' ' + {'line': 'line', 'lidar': 'lidar-center', 'laser': 'target',
-                                'none': 'straight'}.get(source, '')
+                                'ai': 'model', 'none': 'straight'}.get(source, '')
                 if not go:
                     label += ' (ready)'
             if slow:
                 label += ' | SLOW'
             shown = draw_overlay(frame, cfg, line=line, laser=self.laser.current(now) if laser else None,
                                  steer=steer if mode != 'manual' else None, text=label, mode=mode)
+            ai_off = self.ai.offset(now) if mode == 'ai' else None
+            if ai_off is not None:              # 모델이 가리키는 방향 (매뉴얼 예제처럼 파란 원)
+                W = shown.shape[1]
+                cv2.circle(shown, (int((ai_off + 1) / 2.0 * W), 150), 7, (255, 0, 0), 2)
         jpg = None
         if shown is not None:
             ok, buf = cv2.imencode('.jpg', shown, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
@@ -399,11 +487,37 @@ class Teleop(object):
                     'laser': self.laser.current(now) if laser is not None else None,
                     'walls': {'left': r(side[0]), 'right': r(side[1])},
                 },
+                'ai': self.ai.status(),
+                'pid': self._pid_info if mode != 'manual' else None,
+                'scene': self._scene,
                 'battery': self._battery, 'blocked': blocked, 'override': override,
                 'max_speed': self.max_speed,
                 'loop_ms': None if self._loop_ms is None else int(round(self._loop_ms)),
                 'gear': self._gear, 'https_port': self.https_port,
             }
+
+
+PID_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'pid_gains.json')
+
+
+def load_pid_gains():
+    """웹 화면에서 조정해 저장한 PID 게인 (없으면 빈 dict -> config.PID_GAINS 사용)."""
+    try:
+        with open(PID_FILE) as f:
+            data = json.load(f)
+        return dict((k, [float(x) for x in v][:3]) for k, v in data.items() if len(v) >= 3)
+    except (IOError, OSError, ValueError, TypeError, AttributeError):
+        return {}
+
+
+def save_pid_gains(gains):
+    try:
+        tmp = PID_FILE + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(gains, f, indent=1)
+        os.replace(tmp, PID_FILE)
+    except (IOError, OSError) as e:
+        print('[teleop] PID 게인 저장 실패: %s' % e)
 
 
 def _min(a, b):
@@ -602,6 +716,8 @@ def main():
     p.add_argument('--sim-laser', type=float, metavar='M', help='시뮬레이션: M 미터 앞 바닥에 레이저 점')
     p.add_argument('--sim-walls', type=float, metavar='M', help='시뮬레이션: 좌우 M 미터에 벽 (LiDAR)')
     p.add_argument('--sim-obstacle', type=float, metavar='M', help='시뮬레이션: M 미터 앞에 장애물')
+    p.add_argument('--sim-ai', action='store_true',
+                   help='시뮬레이션: AI 주행에 가짜 모델 사용 (OpenCV 선 검출을 느리게 돌림)')
     p.add_argument('--port', type=int, default=8080)
     p.add_argument('--https-port', type=int, default=8443,
                    help='https 포트 (휴대폰 기울기 센서는 https 에서만 동작). 0 이면 끔')
@@ -628,7 +744,13 @@ def main():
         from hardware import RealCar
         hw = RealCar(cfg)
 
-    teleop = Teleop(hw, cfg, max_speed=int(clip(args.max_speed, cfg.MIN_SPEED, 99)), lidar_on=args.lidar)
+    if args.sim:
+        ai_name, ai_spec = 'SimTrackModel', (('sim', None) if args.sim_ai else None)
+    else:
+        ai_name, ai_spec = track_model_spec(cfg, os.path.dirname(os.path.abspath(__file__)))
+    ai = AiSteer(cfg, ai_spec, ai_name)
+    print('[teleop] AI 주행: %s' % ('%s 준비됨 (처음 고를 때 별도 프로세스로 불러옴)' % ai_name if ai_spec else '%s 없음 — 버튼 비활성' % ai_name))
+    teleop = Teleop(hw, cfg, max_speed=int(clip(args.max_speed, cfg.MIN_SPEED, 99)), lidar_on=args.lidar, ai=ai)
     teleop.start()
     if args.bluetooth or args.bt_pair:
         try:

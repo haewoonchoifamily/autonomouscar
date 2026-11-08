@@ -16,6 +16,7 @@ make_handler(link) 의 link 는 다음 메서드가 있어야 합니다.
   /status      상태 JSON (읽기 전용)
   /sensors     ?camera=0|1&ultrasonic=0|1&lidar=0|1 -> 상태 JSON
   /lidar       LiDAR 점 JSON
+  /pid         ?source=line|lidar|laser|ai&kp=&ki=&kd=   조향 PID 게인 보기·바꾸기
   /gear        ?set=P|D   주차/주행 (P 에서는 어떤 명령도 차를 움직이지 않음)
   /shutdown    ?confirm=1 AutoCar 전원 끄기
   /stream      카메라 MJPEG
@@ -102,6 +103,18 @@ def make_handler(link):
                     return
                 link.set_gear(q.get('set', ['P'])[0], q.get('client', [self.client_address[0]])[0][:40])
                 self._json(link.status())
+            elif url.path == '/pid':
+                if not hasattr(link, 'set_pid'):
+                    self.send_error(404)
+                    return
+                if 'source' in q:
+                    try:
+                        vals = [float(q[k][0]) for k in ('kp', 'ki', 'kd')]
+                    except (KeyError, ValueError):
+                        self.send_error(400)
+                        return
+                    link.set_pid(q['source'][0], *vals)
+                self._json({'gains': link.pid_gains()})
             elif url.path == '/shutdown':
                 if not hasattr(link, 'shutdown') or q.get('confirm', ['0'])[0] != '1':
                     self.send_error(404 if not hasattr(link, 'shutdown') else 400)
@@ -165,6 +178,21 @@ PAGE = r"""<!doctype html>
   .cam { position:relative; background:#000; border-radius:8px; overflow:hidden; aspect-ratio:1/1;
          width:min(100%, 52vh); margin:0 auto; }
   .cam img { width:100%; height:100%; object-fit:contain; display:block; }
+  .cam canvas.camPath { position:absolute; inset:0; width:100%; height:100%; aspect-ratio:auto;
+                        background:transparent; border-radius:0; cursor:default; pointer-events:none; }
+  canvas#view3d { aspect-ratio:16/9; cursor:default; }
+  .legend { display:flex; flex-wrap:wrap; gap:4px 12px; margin-top:8px; color:var(--dim); font-size:12px; }
+  .legend i { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:4px; vertical-align:-1px; }
+  .pidbox { margin-top:12px; border-top:1px solid var(--line); padding-top:10px; }
+  .pidbox summary { cursor:pointer; font-weight:600; font-size:14px; margin-bottom:8px; }
+  .pidbox select, .pidbox input { background:var(--bg); color:var(--text); border:1px solid var(--line);
+                                  border-radius:6px; padding:4px 6px; font:inherit; }
+  .pidgrid { display:grid; grid-template-columns:repeat(3,1fr); gap:6px; margin:8px 0; }
+  .pidgrid label { display:flex; flex-direction:column; gap:2px; font-size:12px; color:var(--dim); }
+  .pidgrid input { width:100%; }
+  #pidApply { background:var(--accent); color:#fff; border:0; border-radius:6px; padding:6px 14px; cursor:pointer; }
+  .pidnow { margin-top:8px; font-variant-numeric:tabular-nums; }
+  .chk { display:flex; align-items:center; gap:6px; color:var(--dim); font-size:12px; cursor:pointer; }
   .badge { position:absolute; top:10px; left:10px; padding:4px 10px; border-radius:99px;
            font-weight:600; font-size:13px; background:rgba(0,0,0,.6); }
   .alert { position:absolute; bottom:10px; left:50%; transform:translateX(-50%); padding:6px 14px;
@@ -211,10 +239,12 @@ PAGE = r"""<!doctype html>
   .row { display:flex; justify-content:space-between; align-items:center; gap:8px; }
   .keys { color:var(--dim); font-size:12px; margin-top:12px; line-height:1.6; }
   kbd { background:var(--bg); border:1px solid var(--line); border-radius:4px; padding:0 5px; }
-  .modes { display:grid; grid-template-columns:repeat(3,1fr); gap:6px; margin-top:12px; }
+  .modes { display:grid; grid-template-columns:repeat(4,1fr); gap:6px; margin-top:12px; }
   .modes button { height:38px; border:1px solid var(--line); border-radius:8px; background:var(--bg);
                   color:var(--text); font:600 13px system-ui, "Malgun Gothic", sans-serif; cursor:pointer; }
   .modes button.on { background:var(--accent); border-color:var(--accent); }
+  .modes button:disabled { opacity:.4; cursor:not-allowed; }
+  @media (max-width:420px) { .modes { grid-template-columns:repeat(2,1fr); } }
   .gobtn { display:none; width:100%; height:64px; margin-top:12px; border:0; border-radius:10px; cursor:pointer;
            background:var(--ok); color:#06210d; font:700 18px system-ui, "Malgun Gothic", sans-serif; }
   .gobtn.running { background:var(--stop); color:#fff; }
@@ -267,10 +297,28 @@ PAGE = r"""<!doctype html>
       </div>
       <div class="cam">
         <img id="cam" src="/stream" alt="AutoCar 카메라">
+        <canvas class="camPath" id="camPath"></canvas>
         <div class="offmask" id="camOff">카메라 꺼짐</div>
         <div class="badge" id="conn">연결 중…</div>
         <div class="notice" id="notice"></div>
         <div class="alert" id="alert"></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="head">
+        <h2>주행 화면</h2>
+        <label class="chk" title="카메라 영상 위에 예상 경로를 겹쳐 그림"><input type="checkbox" id="camPathOn" checked>카메라에 경로</label>
+        <div class="info" id="viewInfo"></div>
+      </div>
+      <canvas id="view3d" width="640" height="360"></canvas>
+      <div class="legend">
+        <span><i style="background:var(--accent)"></i>가려는 경로</span>
+        <span><i style="background:var(--stop)"></i>경로 위 · 정지 거리</span>
+        <span><i style="background:var(--warn)"></i>경로 위 · 감속 구역</span>
+        <span><i style="background:#e8d44d"></i>경로 위 · 먼 곳</span>
+        <span><i style="background:#8a93a0"></i>경로 밖</span>
+        <span><i style="background:#a46cf0"></i>LiDAR 점</span>
       </div>
     </section>
 
@@ -320,7 +368,8 @@ PAGE = r"""<!doctype html>
     <div id="driveUI">
     <div class="modes" id="modes">
       <button data-mode="manual" class="on">수동</button>
-      <button data-mode="auto">자동 주행</button>
+      <button data-mode="auto" title="규칙 기반: OpenCV 기준선 + LiDAR 가운데 유지">자동(일반)</button>
+      <button data-mode="ai" id="aiBtn" title="학습한 트랙 모델(Track_Model.h5)이 조향을 예측">AI 주행</button>
       <button data-mode="laser">레이저 추적</button>
     </div>
     <div class="inputs" id="inputs">
@@ -344,9 +393,9 @@ PAGE = r"""<!doctype html>
     </div>
     <div class="assist" id="assist"></div>
     <div class="pad" id="pad">
-      <span></span><button data-k="up">▲</button><span></span>
+      <button data-k="ul" title="전진 + 왼쪽 (Q)">◤</button><button data-k="up" title="전진 (↑, W)">▲</button><button data-k="ur" title="전진 + 오른쪽 (E)">◥</button>
       <button data-k="left">◀</button><button class="stopbtn" data-k="stop">정지</button><button data-k="right">▶</button>
-      <span></span><button data-k="down">▼</button><span></span>
+      <button data-k="dl" title="후진 + 왼쪽 (Z)">◣</button><button data-k="down" title="후진 (↓, S)">▼</button><button data-k="dr" title="후진 + 오른쪽 (C)">◢</button>
     </div>
     <label><span class="row"><span>최대 속도</span><b id="speedv"></b></span>
       <input type="range" id="speed" min="25" max="99" value="40"></label>
@@ -354,9 +403,25 @@ PAGE = r"""<!doctype html>
       <input type="range" id="steer" min="20" max="100" value="80"></label>
     <label class="row"><span>장애물 정지 끄기 (주의)</span><input type="checkbox" id="override"></label>
     <label class="row"><span>수동에서도 영상 분석 표시</span><input type="checkbox" id="overlay"></label>
+    <details class="pidbox" id="pidbox">
+      <summary>조향 PID (자동·레이저·AI)</summary>
+      <div class="row"><span class="muted">대상</span>
+        <select id="pidSrc">
+          <option value="line">카메라 기준선</option><option value="lidar">LiDAR 가운데</option>
+          <option value="laser">레이저 점</option><option value="ai">AI 모델</option>
+        </select></div>
+      <div class="pidgrid">
+        <label>Kp<input type="number" id="pidKp" step="0.05" min="0" max="10"></label>
+        <label>Ki<input type="number" id="pidKi" step="0.01" min="0" max="10"></label>
+        <label>Kd<input type="number" id="pidKd" step="0.01" min="0" max="10"></label>
+      </div>
+      <button type="button" id="pidApply">적용</button> <span class="muted" id="pidMsg"></span>
+      <div class="muted pidnow" id="pidNow">출발하면 P·I·D 값이 여기 보입니다.</div>
+    </details>
     </div>
     <div class="keys"><kbd>↑</kbd><kbd>W</kbd> 전진 · <kbd>↓</kbd><kbd>S</kbd> 후진 ·
       <kbd>←</kbd><kbd>A</kbd> / <kbd>→</kbd><kbd>D</kbd> 조향 · <kbd>Space</kbd> 정지<br>
+      대각선: <kbd>Q</kbd> 전진+좌 · <kbd>E</kbd> 전진+우 · <kbd>Z</kbd> 후진+좌 · <kbd>C</kbd> 후진+우<br>
       자동 주행·레이저 추적: <kbd>Enter</kbd> 출발/정지<br>
       창을 벗어나거나 연결이 끊기면 차가 자동으로 멈춥니다.</div>
     <button class="danger" id="shutdown">시스템 종료 (AutoCar 전원 끄기)</button>
@@ -366,7 +431,11 @@ PAGE = r"""<!doctype html>
 <script>
 const held = new Set();
 const keymap = {ArrowUp:'up', KeyW:'up', ArrowDown:'down', KeyS:'down',
-                ArrowLeft:'left', KeyA:'left', ArrowRight:'right', KeyD:'right', Space:'stop'};
+                ArrowLeft:'left', KeyA:'left', ArrowRight:'right', KeyD:'right', Space:'stop',
+                KeyQ:'ul', KeyE:'ur', KeyZ:'dl', KeyC:'dr'};     // 대각선: 전/후진 + 최대 조향
+// 대각선 버튼은 앞/뒤와 좌/우를 함께 누른 것과 같음
+const HAS = {up: ['up', 'ul', 'ur'], down: ['down', 'dl', 'dr'], left: ['left', 'ul', 'dl'], right: ['right', 'ur', 'dr']};
+const isHeld = dir => HAS[dir].some(k => held.has(k));
 const $ = id => document.getElementById(id);
 let steer = 0, stopUntil = 0, inflight = false, last = null;
 let mode = 'manual', running = false;     // running: 자동 모드에서 '출발' 상태
@@ -533,8 +602,8 @@ function tick() {
       target = tiltAmount(tilt.lr, TILT.deadLR, TILT.fullLR);
     }
   } else {
-    const fwd = !stopping && held.has('up'), back = !stopping && held.has('down');
-    target = (held.has('right') ? 1 : 0) - (held.has('left') ? 1 : 0);
+    const fwd = !stopping && isHeld('up'), back = !stopping && isHeld('down');
+    target = (isHeld('right') ? 1 : 0) - (isHeld('left') ? 1 : 0);
     speed = fwd === back ? 0 : (fwd ? maxSpd : -maxSpd);
   }
   steer += Math.max(-0.25, Math.min(0.25, target * maxSteer - steer));   // 부드럽게 꺾기
@@ -573,6 +642,8 @@ function meter(bar, stopMark, v, lim, stopAt) {
 }
 function show(s) {
   last = s;
+  draw3d(); drawCamPath();
+  showPid(s.pid);
   if (s.link_down) offline();
   else if (s.control === 'other') {
     $('conn').textContent = '보기 전용 — 다른 기기가 운전 중';
@@ -582,6 +653,12 @@ function show(s) {
     $('conn').style.color = 'var(--ok)';
   }
   if (s.gear) showGear(s.gear);
+  if (s.ai) {                              // 모델 파일이 없으면 AI 주행 버튼을 끔
+    $('aiBtn').disabled = s.ai.state === 'missing';
+    $('aiBtn').title = s.ai.state === 'missing'
+      ? `AI 모델 파일(${s.ai.model})이 차에 없습니다 — 매뉴얼 10장에서 학습해 teleop.py 옆에 두세요`
+      : '학습한 트랙 모델이 조향을 예측 (처음 고를 때 수십 초 로딩)';
+  }
   $('spd').textContent = s.speed;
   $('front').textContent = fmt(s.front);
   $('bat').textContent = s.battery == null ? '-' : s.battery.toFixed(1);
@@ -600,8 +677,15 @@ function show(s) {
     if (a.line) parts.push(`기준선 ${a.line.found ? '찾음' : '없음'} (신뢰도 ${a.line.confidence})`);
     if (a.walls && (a.walls.left != null || a.walls.right != null))
       parts.push(`벽 좌 ${fmt(a.walls.left)} / 우 ${fmt(a.walls.right)} cm`);
+    if (mode === 'ai' && s.ai) {
+      const ai = s.ai;
+      const st = {missing: '모델 없음', idle: '대기', loading: '불러오는 중', ready: '준비됨', error: '오류'}[ai.state] || ai.state;
+      parts.push(`AI 모델 ${ai.model}: ${st}` + (ai.state === 'ready' ? ` · ${fmt(ai.fps)} fps · 추론 ${fmt(ai.infer_ms)} ms` : '') +
+                 (ai.detail ? ` (${ai.detail})` : ''));
+    }
     if (mode === 'laser') parts.push(a.laser ? `레이저 점 x ${a.laser.x}, 아래로 ${Math.round(a.laser.y * 100)}%` : '레이저 점 안 보임');
-    parts.push(`조향 ${(s.steer || 0) >= 0 ? '+' : ''}${(s.steer || 0).toFixed(2)}`);
+    parts.push(`조향 ${(s.steer || 0) >= 0 ? '+' : ''}${(s.steer || 0).toFixed(2)}` +
+               (s.pid ? ` (PID: P ${s.pid.p.toFixed(2)} · I ${s.pid.i.toFixed(2)} · D ${s.pid.d.toFixed(2)})` : ''));
     $('assist').innerHTML = parts.join('<br>');
   }
 
@@ -649,6 +733,192 @@ function show(s) {
 }
 function offline() { $('conn').textContent = '연결 끊김'; $('conn').style.color = 'var(--stop)'; }
 
+
+// ------------------------------------------------------------------ 조향 PID 게인
+let pidGains = {};
+const PID_NAME = {line: '기준선', lidar: 'LiDAR 가운데', laser: '레이저', ai: 'AI'};
+function showPidInputs() {
+  const g = pidGains[$('pidSrc').value];
+  if (!g) return;
+  $('pidKp').value = g[0]; $('pidKi').value = g[1]; $('pidKd').value = g[2];
+}
+function loadPid(q) {
+  return fetch('/pid' + (q || ''), {cache: 'no-store'}).then(r => r.json()).then(v => { pidGains = v.gains || {}; showPidInputs(); });
+}
+$('pidSrc').addEventListener('change', showPidInputs);
+$('pidApply').addEventListener('click', () => {
+  const src = $('pidSrc').value, v = ['pidKp', 'pidKi', 'pidKd'].map(id => parseFloat($(id).value));
+  if (v.some(x => !(x >= 0))) { $('pidMsg').textContent = '0 이상 숫자를 넣으세요'; return; }
+  loadPid(`?source=${src}&kp=${v[0]}&ki=${v[1]}&kd=${v[2]}`)
+    .then(() => { $('pidMsg').textContent = '적용·저장됨'; setTimeout(() => $('pidMsg').textContent = '', 2000); })
+    .catch(() => { $('pidMsg').textContent = '실패'; });
+});
+$('pidbox').addEventListener('toggle', () => { if ($('pidbox').open) loadPid().catch(() => {}); });
+function showPid(p) {
+  if (!p) { $('pidNow').textContent = '출발하면 P·I·D 값이 여기 보입니다.'; return; }
+  const f = v => (v >= 0 ? '+' : '') + v.toFixed(2);
+  $('pidNow').textContent = `${PID_NAME[p.source] || p.source}: 오차 ${f(p.err)} → P ${f(p.p)} · I ${f(p.i)} · D ${f(p.d)}` +
+    (p.ff ? ` · 기울기 ${f(p.ff)}` : '') + ` = 조향 ${f(p.out)}`;
+  if ($('pidbox').open && !$('pidbox').contains(document.activeElement) && $('pidSrc').value !== p.source && pidGains[p.source]) {
+    $('pidSrc').value = p.source; showPidInputs();
+  }
+}
+
+// ------------------------------------------------------------------ 주행 화면 (예상 경로·장애물)
+// 좌표: LiDAR 중심 원점, x = 앞(cm), y = 오른쪽(cm). 서버의 scene.py 가 경로와 장애물 상자를 계산합니다.
+const LEVEL_COLOR = {stop: '--stop', slow: '--warn', path: '#e8d44d', side: '#8a93a0'};
+const levelColor = (lv, c) => { const v = LEVEL_COLOR[lv] || '#8a93a0'; return v.startsWith('--') ? c(v) : v; };
+const LEVEL_TEXT = {stop: '정지 거리', slow: '감속 구역', path: '', side: ''};
+let camPathOn = store.get('campath', '1') === '1';
+$('camPathOn').checked = camPathOn;
+$('camPathOn').addEventListener('change', e => { camPathOn = e.target.checked; store.set('campath', camPathOn ? '1' : '0'); drawCamPath(); });
+
+function sizeCanvas(cv, ratio) {
+  const dpr = window.devicePixelRatio || 1;
+  const w = Math.round(cv.clientWidth * dpr) || 640, h = Math.round(w / ratio);
+  if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+  return [w, h, dpr];
+}
+// 차 뒤 위쪽에서 내려다보는 가상 카메라
+function chaseProject(W, H, x, y, z) {
+  const cx = -130, ch = 135, th = 30 * Math.PI / 180, f = (W / 2) / Math.tan(35 * Math.PI / 180);
+  const dx = x - cx, dz = (z || 0) - ch;
+  const zc = dx * Math.cos(th) - dz * Math.sin(th);
+  const yc = -dx * Math.sin(th) - dz * Math.cos(th);
+  if (zc < 5) return null;
+  return [W / 2 + f * y / zc, H * 0.30 + f * yc / zc];
+}
+function pathEdges(sc) {
+  const hw = sc.half_width, L = [], R = [];
+  for (const [x, y, h] of sc.path) {
+    const nx = -Math.sin(h), ny = Math.cos(h);
+    L.push([x - nx * hw, y - ny * hw]); R.push([x + nx * hw, y + ny * hw]);
+  }
+  return [L, R];
+}
+function polyPath(ctx, pts) {
+  let first = true;
+  ctx.beginPath();
+  for (const p of pts) { if (!p) continue; first ? ctx.moveTo(p[0], p[1]) : ctx.lineTo(p[0], p[1]); first = false; }
+  ctx.closePath();
+}
+function polyLine(ctx, pts) {
+  let first = true;
+  ctx.beginPath();
+  for (const p of pts) { if (!p) continue; first ? ctx.moveTo(p[0], p[1]) : ctx.lineTo(p[0], p[1]); first = false; }
+  ctx.stroke();
+}
+// 경로 띠 + 끝의 화살촉 (proj: 지면 (x,y) -> 화면 [px,py])
+function drawPath(ctx, sc, proj, c, dpr) {
+  if (!sc || sc.path.length < 2) return;
+  const [L, R] = pathEdges(sc);
+  const color = sc.parked ? c('--off') : c('--accent');
+  const band = L.map(p => proj(p[0], p[1])).concat(R.slice().reverse().map(p => proj(p[0], p[1])));
+  ctx.globalAlpha = sc.moving ? 0.45 : 0.28;
+  ctx.fillStyle = color; polyPath(ctx, band); ctx.fill();
+  ctx.globalAlpha = 0.9; ctx.strokeStyle = color; ctx.lineWidth = 2 * dpr;
+  polyLine(ctx, L.map(p => proj(p[0], p[1])));
+  polyLine(ctx, R.map(p => proj(p[0], p[1])));
+  const [x, y, h] = sc.path[sc.path.length - 1];
+  if (sc.clear != null) {               // 경로가 장애물 앞에서 끝나면 가로선
+    ctx.globalAlpha = 1; ctx.strokeStyle = levelColor(sc.clear_level, c); ctx.lineWidth = 4 * dpr;
+    polyLine(ctx, [proj(L[L.length - 1][0], L[L.length - 1][1]), proj(R[R.length - 1][0], R[R.length - 1][1])]);
+  } else {                              // 화살촉: 마지막 점에서 진행 방향으로
+    const d = sc.dir, hw = sc.half_width * 1.7, len = 24;
+    const fx = Math.cos(h) * d, fy = Math.sin(h) * d, nx = -Math.sin(h), ny = Math.cos(h);
+    const tip = proj(x + fx * len, y + fy * len), a = proj(x - nx * hw, y - ny * hw), b = proj(x + nx * hw, y + ny * hw);
+    if (tip && a && b) {
+      ctx.globalAlpha = sc.moving ? 0.95 : 0.6; ctx.fillStyle = color;
+      polyPath(ctx, [a, tip, b]); ctx.fill();
+    }
+  }
+  ctx.globalAlpha = 1;
+}
+function drawBox(ctx, W, H, x0, x1, y0, y1, z1, fill, stroke, dpr) {
+  const P = (x, y, z) => chaseProject(W, H, x, y, z);
+  const b = [P(x0, y0, 0), P(x1, y0, 0), P(x1, y1, 0), P(x0, y1, 0)];
+  const t = [P(x0, y0, z1), P(x1, y0, z1), P(x1, y1, z1), P(x0, y1, z1)];
+  if (b.concat(t).some(p => !p)) return;
+  ctx.lineWidth = 1.5 * dpr; ctx.strokeStyle = stroke; ctx.fillStyle = fill;
+  const faces = [[b[1], b[2], t[2], t[1]], [b[0], b[1], t[1], t[0]], [b[3], b[2], t[2], t[3]], [b[0], b[3], t[3], t[0]], t];
+  for (const f of faces) { polyPath(ctx, f); ctx.globalAlpha = 0.5; ctx.fill(); ctx.globalAlpha = 1; ctx.stroke(); }
+}
+function draw3d() {
+  const cv = $('view3d'), [W, H, dpr] = sizeCanvas(cv, 16 / 9);
+  const ctx = cv.getContext('2d'), css = getComputedStyle(document.documentElement);
+  const c = n => css.getPropertyValue(n).trim();
+  const sc = last && last.scene;
+  ctx.clearRect(0, 0, W, H);
+  const proj = (x, y) => chaseProject(W, H, x, y, 0);
+  // 바닥 격자 50cm
+  ctx.strokeStyle = c('--line'); ctx.lineWidth = dpr;
+  for (let x = -50; x <= 400; x += 50) polyLine(ctx, [proj(x, -150), proj(x, 150)]);
+  for (let y = -150; y <= 150; y += 50) polyLine(ctx, [proj(-50, y), proj(400, y)]);
+  if (!sc) { $('viewInfo').textContent = ''; return; }
+  // LiDAR 점
+  if (lastScan && last.sensors && last.sensors.lidar) {
+    ctx.fillStyle = '#a46cf0';
+    for (const [a, cm] of lastScan.points) {
+      if (cm > 400) continue;
+      const t = a * Math.PI / 180, p = proj(cm * Math.cos(t), cm * Math.sin(t));
+      if (!p) continue;
+      const r = Math.max(1.2, 3.2 - cm / 150) * dpr;
+      ctx.beginPath(); ctx.arc(p[0], p[1], r, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+  drawPath(ctx, sc, proj, c, dpr);
+  // 장애물 상자 (먼 것부터)
+  const boxes = sc.obstacles.slice().sort((a, b) => (b.x0 + b.x1) - (a.x0 + a.x1));
+  for (const o of boxes) {
+    const col = levelColor(o.level, c);
+    drawBox(ctx, W, H, o.x0, Math.max(o.x1, o.x0 + 4), o.y0, Math.max(o.y1, o.y0 + 4), o.ultra ? 15 : 22, col, col, dpr);
+  }
+  // 내 차
+  const car = sc.car;
+  drawBox(ctx, W, H, car.rear, car.front, -car.half_width, car.half_width, 16, '#dfe3e8', '#ffffff', dpr);
+  // 글자
+  ctx.font = `600 ${14 * dpr}px system-ui, "Malgun Gothic", sans-serif`;
+  let msg, col;
+  const side = sc.dir > 0 ? '전방' : '후방';
+  if (sc.parked) { msg = 'P 주차 — 움직이지 않음'; col = c('--dim'); }
+  else if (sc.clear != null) {
+    msg = `${side} 경로 위 장애물 ${sc.clear} cm` + (LEVEL_TEXT[sc.clear_level] ? ` — ${LEVEL_TEXT[sc.clear_level]}` : '');
+    col = levelColor(sc.clear_level, c);
+  } else { msg = `${side} 경로 비어 있음`; col = c('--ok'); }
+  ctx.fillStyle = col; ctx.fillText(msg, 10 * dpr, 22 * dpr);
+  $('viewInfo').textContent = `조향 ${(last.steer || 0) >= 0 ? '+' : ''}${(last.steer || 0).toFixed(2)} · ${sc.dir > 0 ? '전진' : '후진'} · 물체 ${sc.obstacles.length}개`;
+}
+// 카메라 영상 위 경로 (scene.cam: 영상 좌표 0~1 의 좌·우 가장자리, 전진일 때만)
+function drawCamPath() {
+  const cv = $('camPath'), [W, H, dpr] = sizeCanvas(cv, 1);
+  const ctx = cv.getContext('2d'), css = getComputedStyle(document.documentElement);
+  const c = n => css.getPropertyValue(n).trim();
+  ctx.clearRect(0, 0, W, H);
+  const sc = last && last.scene;
+  if (!camPathOn || !sc || !sc.cam || !last.sensors || !last.sensors.camera) return;
+  const L = sc.cam.left.map(p => [p[0] * W, p[1] * H]), R = sc.cam.right.map(p => [p[0] * W, p[1] * H]);
+  const color = sc.parked ? c('--off') : c('--accent');
+  ctx.globalAlpha = sc.moving ? 0.35 : 0.22; ctx.fillStyle = color;
+  polyPath(ctx, L.concat(R.slice().reverse())); ctx.fill();
+  ctx.globalAlpha = 0.9; ctx.strokeStyle = color; ctx.lineWidth = 2.5 * dpr;
+  polyLine(ctx, L); polyLine(ctx, R);
+  const a = L[L.length - 1], b = R[R.length - 1];
+  if (sc.clear != null) {
+    ctx.globalAlpha = 1; ctx.strokeStyle = levelColor(sc.clear_level, c); ctx.lineWidth = 4 * dpr;
+    polyLine(ctx, [a, b]);
+  } else {                              // 화살촉
+    const pa = L[L.length - 2], pb = R[R.length - 2];
+    const mx = (a[0] + b[0]) / 2, my = (a[1] + b[1]) / 2, px = (pa[0] + pb[0]) / 2, py = (pa[1] + pb[1]) / 2;
+    const w = Math.hypot(b[0] - a[0], b[1] - a[1]), n = Math.hypot(mx - px, my - py) || 1;
+    const ux = (mx - px) / n, uy = (my - py) / n;
+    ctx.globalAlpha = sc.moving ? 0.95 : 0.6; ctx.fillStyle = color;
+    polyPath(ctx, [[mx - uy * w * 0.85, my + ux * w * 0.85], [mx + ux * w * 1.1, my + uy * w * 1.1],
+                   [mx + uy * w * 0.85, my - ux * w * 0.85]]);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
 // ------------------------------------------------------------------ LiDAR 레이더
 const ranges = [100, 200, 400, 800];      // cm, 캔버스를 누르면 바뀜
 let rangeIdx = 1, lidarInflight = false, lidarInfo = '', lastScan = null;
@@ -686,6 +956,15 @@ function drawRadar(v, message) {
     ctx.fillText(message, mid, mid - 30 * dpr); ctx.textAlign = 'start';
     return;
   }
+  const sc = last && last.scene;
+  if (sc) {
+    drawPath(ctx, sc, (x, y) => [mid + y * k, mid - x * k], c, dpr);
+    ctx.lineWidth = 2 * dpr;
+    for (const o of sc.obstacles) {
+      ctx.strokeStyle = levelColor(o.level, c);
+      ctx.strokeRect(mid + o.y0 * k - 2 * dpr, mid - o.x1 * k - 2 * dpr, (o.y1 - o.y0) * k + 4 * dpr, (o.x1 - o.x0) * k + 4 * dpr);
+    }
+  }
   if (!v) return;
   const lim = (last && last.limits) || {stop: 25, slow: 60};
   for (const [a, cm] of v.points) {
@@ -710,7 +989,7 @@ function pollLidar() {
   }).catch(() => {}).finally(() => { lidarInflight = false; });
 }
 drawRadar(null, 'LiDAR 꺼짐');
-addEventListener('resize', () => drawRadar(lastScan));
+addEventListener('resize', () => { drawRadar(lastScan); draw3d(); drawCamPath(); });
 setInterval(tick, 100);
 setInterval(pollLidar, 250);
 </script>

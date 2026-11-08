@@ -140,3 +140,40 @@ class Config(object):
     LASER_NEAR_Y = 0.65         # 이보다 아래면 가까워진 것으로 보고 속도를 줄임
     LASER_NEAR_FACTOR = 0.6
     K_LASER = 1.0               # 점의 가로 위치(-1~1) -> 조향
+
+    # ---------------- AI 주행 (학습 모델, ai_drive.py)
+    K_AI = 1.0                  # 모델이 예측한 조향(-1~1)에 곱하는 값
+    AI_MAX_AGE = 0.5            # 이보다 오래된 예측은 쓰지 않음 (초) -> 차가 멈춤
+    AI_LOAD_TIMEOUT = 240       # 모델 프로세스가 이 시간 안에 준비되지 않으면 오류 (TensorFlow 로딩이 느림)
+    AI_INFER_TIMEOUT = 3.0      # 한 프레임 예측이 이보다 오래 걸리면 오류로 보고 멈춤
+
+    # ---------------- 보조 주행 조향 PID (teleop: 자동·레이저·AI). 오차는 모두 -1~1 (+ 면 목표가 오른쪽)
+    #   line  : 카메라 기준선의 가로 위치 (+ 기울기는 K_HEADING 으로 앞먹임)
+    #   lidar : (우 - 좌) / (우 + 좌) 벽 거리 차이, 한쪽 벽만 있으면 그 벽에서 떨어진 정도
+    #   laser : 레이저 점의 가로 위치 / ai : 모델이 예측한 목표점의 가로 위치
+    # 웹 화면 '조향 PID' 에서 바꾸면 pid_gains.json 에 저장되어 다음 실행에도 쓰입니다.
+    PID_GAINS = {               # [Kp, Ki, Kd]
+        'line': [0.9, 0.05, 0.12],
+        'lidar': [1.2, 0.05, 0.15],
+        'laser': [1.0, 0.0, 0.10],
+        'ai': [1.0, 0.0, 0.10],
+    }
+    PID_I_LIMIT = 0.5           # 적분 누적 한계 (오차·초)
+    PID_D_ALPHA = 0.4           # 미분 저역통과 (0~1, 작을수록 부드러움)
+
+    # ---------------- 주행 화면: 예상 경로·장애물 (scene.py). 좌표는 LiDAR 중심 기준 cm
+    # 아래 차체·카메라 치수는 추정값입니다. 자로 재서 맞추면 화면의 경로가 실제와 겹칩니다.
+    MAX_STEER_DEG = 25          # 조향 1.0 일 때 앞바퀴 각도
+    WHEELBASE_CM = 20           # 앞·뒤 축 사이
+    REAR_AXLE_X_CM = -6         # LiDAR 중심에서 뒤축까지 (뒤가 -)
+    CAR_WIDTH_CM = 20           # 차 폭
+    PATH_MARGIN_CM = 5          # 경로 폭 = 차 폭 + 양쪽 여유 (LIDAR_CORRIDOR_CM 와 비슷하게)
+    PATH_LENGTH_CM = 200        # 화면에 그릴 경로 길이
+    SCENE_RANGE_CM = 400        # 이보다 먼 LiDAR 점은 장면에서 뺌
+    CLUSTER_GAP_CM = 12         # 이웃한 점이 이보다 가까우면 같은 물체
+    BOX_MAX_CM = 60             # 이보다 큰 묶음은 벽으로 보고 상자를 그리지 않음
+    SCENE_MAX_BOXES = 20
+    CAM_X_CM = 18               # LiDAR 중심에서 카메라까지 (앞이 +)
+    CAM_HEIGHT_CM = 20          # 바닥에서 카메라 렌즈까지
+    CAM_PITCH_DEG = 20          # 카메라가 아래로 숙인 각도
+    CAM_HFOV_DEG = 62           # 카메라 가로 화각 (300x300 영상 기준)
