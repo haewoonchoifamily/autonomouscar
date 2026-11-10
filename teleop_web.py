@@ -16,6 +16,7 @@ make_handler(link) 의 link 는 다음 메서드가 있어야 합니다.
   /status      상태 JSON (읽기 전용)
   /sensors     ?camera=0|1&ultrasonic=0|1&lidar=0|1 -> 상태 JSON
   /lidar       LiDAR 점 JSON
+  /stream2     먼 거리 웹캠 MJPEG (먼 기준선 분석 표시)
   /pid         ?source=line|lidar|laser|ai&kp=&ki=&kd=   조향 PID 게인 보기·바꾸기
   /gear        ?set=P|D   주차/주행 (P 에서는 어떤 명령도 차를 움직이지 않음)
   /shutdown    ?confirm=1 AutoCar 전원 끄기
@@ -93,7 +94,7 @@ def make_handler(link):
                     self.send_error(404)
                     return
                 link.set_sensors(dict((k, q[k][0] == '1')
-                                      for k in ('camera', 'ultrasonic', 'lidar') if k in q))
+                                      for k in ('camera', 'ultrasonic', 'lidar', 'webcam') if k in q))
                 self._json(link.status())
             elif url.path == '/status':         # 읽기 전용 (조종권에 영향 없음)
                 self._json(link.status())
@@ -127,11 +128,16 @@ def make_handler(link):
                     return
                 self._json(link.lidar_view())
             elif url.path == '/stream':
-                self._stream()
+                self._stream(link.jpeg)
+            elif url.path == '/stream2':
+                if not hasattr(link, 'webcam_jpeg'):
+                    self.send_error(404)
+                    return
+                self._stream(link.webcam_jpeg, period=0.06)
             else:
                 self.send_error(404)
 
-        def _stream(self):
+        def _stream(self, getter, period=0.0):
             self.send_response(200)
             self.send_header('Content-Type', 'multipart/x-mixed-replace; boundary=frame')
             self.send_header('Cache-Control', 'no-store')
@@ -139,11 +145,13 @@ def make_handler(link):
             last = -1
             try:
                 while True:
-                    fid, jpg = link.jpeg()
+                    fid, jpg = getter()
                     if jpg is None or fid == last:
                         time.sleep(0.02)
                         continue
                     last = fid
+                    if period:
+                        time.sleep(period)          # 웹캠은 약 15fps 로 보냄 (대역폭·CPU 절약)
                     self.wfile.write(b'--frame\r\nContent-Type: image/jpeg\r\n')
                     self.wfile.write(('Content-Length: %d\r\n\r\n' % len(jpg)).encode('ascii'))
                     self.wfile.write(jpg)
@@ -181,6 +189,7 @@ PAGE = r"""<!doctype html>
   .cam canvas.camPath { position:absolute; inset:0; width:100%; height:100%; aspect-ratio:auto;
                         background:transparent; border-radius:0; cursor:default; pointer-events:none; }
   canvas#view3d { aspect-ratio:16/9; cursor:default; }
+  .cam.webcam { aspect-ratio:4/3; width:min(100%, 60vh); }
   .legend { display:flex; flex-wrap:wrap; gap:4px 12px; margin-top:8px; color:var(--dim); font-size:12px; }
   .legend i { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:4px; vertical-align:-1px; }
   .pidbox { margin-top:12px; border-top:1px solid var(--line); padding-top:10px; }
@@ -305,6 +314,19 @@ PAGE = r"""<!doctype html>
       </div>
     </section>
 
+    <section class="card sensor-ui" id="webCard">
+      <div class="head">
+        <h2>웹캠 (먼 거리)</h2>
+        <label class="switch" title="웹캠 켜기/끄기"><input type="checkbox" data-sensor="webcam" checked><span></span></label>
+        <div class="info" id="webInfo"></div>
+      </div>
+      <div class="cam webcam">
+        <img id="web" alt="먼 거리 웹캠">
+        <div class="offmask" id="webOff">웹캠 꺼짐</div>
+      </div>
+      <div class="muted" id="farInfo" style="margin-top:8px"></div>
+    </section>
+
     <section class="card">
       <div class="head">
         <h2>주행 화면</h2>
@@ -319,6 +341,7 @@ PAGE = r"""<!doctype html>
         <span><i style="background:#e8d44d"></i>경로 위 · 먼 곳</span>
         <span><i style="background:#8a93a0"></i>경로 밖</span>
         <span><i style="background:#a46cf0"></i>LiDAR 점</span>
+        <span><i style="background:#3fd07a"></i>웹캠이 본 먼 기준선</span>
       </div>
     </section>
 
@@ -409,6 +432,7 @@ PAGE = r"""<!doctype html>
         <select id="pidSrc">
           <option value="line">카메라 기준선</option><option value="lidar">LiDAR 가운데</option>
           <option value="laser">레이저 점</option><option value="ai">AI 모델</option>
+          <option value="far" id="pidFarOpt" hidden>웹캠 먼 기준선</option>
         </select></div>
       <div class="pidgrid">
         <label>Kp<input type="number" id="pidKp" step="0.05" min="0" max="10"></label>
@@ -701,6 +725,21 @@ function show(s) {
   const ldSwitch = document.querySelector('input[data-sensor=lidar]');
   ldSwitch.disabled = !s.lidar_available;
 
+  // 먼 거리 웹캠 (켜져 있을 때만 영상을 받음)
+  const webSw = document.querySelector('input[data-sensor=webcam]');
+  webSw.disabled = !s.webcam_available;
+  $('webCard').style.display = s.webcam_available ? '' : 'none';
+  $('pidFarOpt').hidden = !s.webcam_available;
+  const webOn = !!s.sensors.webcam;
+  $('webOff').style.display = webOn ? 'none' : 'flex';
+  if (webOn && !$('web').getAttribute('src')) $('web').src = '/stream2';
+  if (!webOn && $('web').getAttribute('src')) $('web').removeAttribute('src');
+  $('webInfo').textContent = s.webcam ? `${s.webcam.fps == null ? '-' : s.webcam.fps} fps · ${s.webcam.size || '-'}` : '꺼짐';
+  const fr = s.far;
+  $('farInfo').innerHTML = !webOn ? '' : !fr ? '먼 기준선 <b>안 보임</b>' :
+    `먼 기준선 <b>보임</b> · ${fr.range[0]}~${fr.range[1]} m · 곡률 ${fr.curvature >= 0 ? '+' : ''}${fr.curvature} /m ` +
+    `(${Math.abs(fr.curvature) < 0.05 ? '직선' : fr.curvature > 0 ? '오른쪽 곡선' : '왼쪽 곡선'}) · 신뢰도 ${fr.confidence}`;
+
   // 카메라
   $('camOff').style.display = s.sensors.camera ? 'none' : 'flex';
   $('camInfo').textContent = s.camera ? `${s.camera.fps == null ? '-' : s.camera.fps} fps · ${s.camera.size || '-'}` : '꺼짐';
@@ -736,7 +775,7 @@ function offline() { $('conn').textContent = '연결 끊김'; $('conn').style.co
 
 // ------------------------------------------------------------------ 조향 PID 게인
 let pidGains = {};
-const PID_NAME = {line: '기준선', lidar: 'LiDAR 가운데', laser: '레이저', ai: 'AI'};
+const PID_NAME = {line: '기준선', lidar: 'LiDAR 가운데', laser: '레이저', ai: 'AI', far: '웹캠 먼 기준선'};
 function showPidInputs() {
   const g = pidGains[$('pidSrc').value];
   if (!g) return;
@@ -867,6 +906,11 @@ function draw3d() {
     }
   }
   drawPath(ctx, sc, proj, c, dpr);
+  if (sc.far && sc.far.length >= 2) {          // 웹캠이 본 먼 기준선 (초록)
+    ctx.strokeStyle = '#3fd07a'; ctx.lineWidth = 3 * dpr; ctx.setLineDash([8 * dpr, 6 * dpr]);
+    polyLine(ctx, sc.far.map(p => proj(p[0], p[1])));
+    ctx.setLineDash([]);
+  }
   // 장애물 상자 (먼 것부터)
   const boxes = sc.obstacles.slice().sort((a, b) => (b.x0 + b.x1) - (a.x0 + a.x1));
   for (const o of boxes) {

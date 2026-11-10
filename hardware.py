@@ -20,6 +20,66 @@ def _clip(v, lo, hi):
     return max(lo, min(hi, v))
 
 
+class Webcam(object):
+    """USB 웹캠을 별도 스레드에서 계속 읽어 최신 프레임만 보관 (먼 거리 주행용)."""
+
+    def __init__(self, cfg):
+        import threading
+        self.cfg = cfg
+        self._lock = threading.Lock()
+        self._frame = None
+        self._id = 0
+        self._on = True
+        self._cap = None
+        self._running = True
+        self._t = threading.Thread(target=self._loop)
+        self._t.daemon = True
+        self._t.start()
+
+    def _open(self):
+        cap = cv2.VideoCapture(self.cfg.WEBCAM_DEV, cv2.CAP_V4L2)
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.cfg.WEBCAM_W)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.cfg.WEBCAM_H)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        return cap if cap.isOpened() else None
+
+    def _loop(self):
+        while self._running:
+            if not self._on:
+                if self._cap is not None:
+                    self._cap.release()
+                    self._cap = None
+                time.sleep(0.2)
+                continue
+            if self._cap is None:
+                self._cap = self._open()
+                if self._cap is None:
+                    time.sleep(2.0)
+                    continue
+            ok, img = self._cap.read()
+            if not ok:
+                self._cap.release()
+                self._cap = None
+                time.sleep(0.5)
+                continue
+            with self._lock:
+                self._frame = img
+                self._id += 1
+
+    def enable(self, on):
+        self._on = bool(on)
+        if not on:
+            with self._lock:
+                self._frame = None
+
+    def latest(self):
+        with self._lock:
+            return self._id, self._frame
+
+    def close(self):
+        self._running = False
+
+
 class RealCar(object):
     def __init__(self, cfg):
         from pop import Pilot, Camera   # Jetson(AutoCar)에만 설치되어 있음
@@ -44,11 +104,27 @@ class RealCar(object):
                 except Exception as e:      # LiDAR 는 옵션 부품
                     print('[hw] LiDAR 를 사용할 수 없습니다 -> 초음파만 사용: %s' % e)
         self._lamp = None
+        self.webcam = None
+        if getattr(cfg, 'USE_WEBCAM', False) and os.path.exists(cfg.WEBCAM_DEV):
+            self.webcam = Webcam(cfg)
+        elif getattr(cfg, 'USE_WEBCAM', False):
+            print('[hw] 웹캠 %s 이 없습니다 -> 먼 거리 주행 끔' % cfg.WEBCAM_DEV)
 
     # ---------------------------------------------------------------- 센서
     def frame(self):
         img = self.cam.value
         return None if img is None else img.copy()
+
+    def has_webcam(self):
+        return self.webcam is not None
+
+    def webcam_enable(self, on):
+        if self.webcam is not None:
+            self.webcam.enable(on)
+
+    def webcam_frame(self):
+        """(프레임 번호, 영상) — 웹캠이 없거나 꺼져 있으면 (번호, None)."""
+        return self.webcam.latest() if self.webcam is not None else (0, None)
 
     def ultrasonic(self):
         """(전방, 후방) cm. 매뉴얼 출력 예: [172, 14]"""
@@ -130,6 +206,8 @@ class RealCar(object):
         finally:
             if self.lidar is not None:
                 self.lidar.stopMotor()
+            if self.webcam is not None:
+                self.webcam.close()
 
 
 class SimCar(object):
@@ -146,7 +224,8 @@ class SimCar(object):
     MAX_CURV = 2.2              # steer=1 일 때 곡률 (1/m)
     SPEED_SCALE = 0.012         # speed 1 당 m/s
 
-    def __init__(self, cfg, obstacle_at=None, seed=0, center_line=False, laser_at=None, walls=None):
+    def __init__(self, cfg, obstacle_at=None, seed=0, center_line=False, laser_at=None, walls=None,
+                 webcam=True):
         self.cfg = cfg
         self.center_line = center_line  # 차선 가운데에 기준선을 그림
         self.laser_at = laser_at        # 이 주행거리(m) 지점 바닥에 녹색 레이저 점
@@ -165,6 +244,11 @@ class SimCar(object):
         self.max_abs_e = 0.0
         self.min_obstacle_gap = float('inf')
         self.collided = False
+        self.webcam = webcam            # 먼 거리 웹캠 영상도 그림 (WEBCAM_* 설치값으로 원근 투영)
+        self._web_on = True
+        self._web_id = 0
+        self._web_t = 0.0
+        self._web_img = None
 
     # 도로 곡률: 직선 -> 우곡선 -> 직선 -> 좌곡선 반복
     def curvature(self, s):
@@ -243,6 +327,72 @@ class SimCar(object):
                 x = int(W / 2.0 + (center + self.laser_lat) * px_per_m)
                 cv2.circle(img, (x, y), 4, (60, 255, 60), -1)       # 녹색 점 + 포화된 흰 중심
                 cv2.circle(img, (x, y), 1, (255, 255, 255), -1)
+        return img
+
+    # ---------------------------------------------------------------- 먼 거리 웹캠 (시뮬레이션)
+    def has_webcam(self):
+        return bool(self.webcam)
+
+    def webcam_enable(self, on):
+        self._web_on = bool(on)
+
+    def webcam_frame(self):
+        if not self.webcam or not self._web_on:
+            return self._web_id, None
+        now = time.time()
+        if now - self._web_t < 1.0 / 25:          # 25 fps 를 넘지 않게 (같은 번호 = 새 프레임 아님)
+            return self._web_id, self._web_img
+        self._web_t = now
+        self._web_id += 1
+        self._web_img = self._render_webcam()
+        return self._web_id, self._web_img
+
+    def _render_webcam(self):
+        """차선 좌표계의 바닥 선들을 웹캠 위치·각도로 원근 투영해서 그림."""
+        from far_view import WebcamGeom
+        self._step()
+        c = self.cfg
+        W, H = c.WEBCAM_W, c.WEBCAM_H
+        g = WebcamGeom(c, W, H)
+        img = np.full((H, W, 3), 225, np.uint8)                   # 벽
+        horizon = g.row_of(50.0)
+        hv = int(_clip(horizon if horizon is not None else H / 2, 0, H))
+        img[hv:] = (95, 105, 115)                                  # 바닥
+        img[hv:] += self.rng.randint(0, 12, (H - hv, W, 1)).astype(np.uint8)
+        cam_ahead = (c.WEBCAM_X_CM - c.LIDAR_OFFSET_CM) / 100.0   # 앞 범퍼(차 위치 s) 기준 웹캠 위치
+        # 앞쪽 도로 중심선의 가로 위치: 각도·곡률을 거리를 따라 적분 (앞으로 올 곡선이 보이도록)
+        ds = 0.05
+        d_list, lat_list = [], []
+        lat, ang = -self.e, -self.psi
+        d = 0.0
+        while d < 6.0:
+            d_list.append(d)
+            lat_list.append(lat)
+            ang += self.curvature(self.s + d) * ds
+            lat += math.sin(ang) * ds
+            d += ds
+        sides = (-1, 0, 1) if self.center_line else (-1, 1)
+        half_w = c.LINE_WIDTH_M / 2.0
+        for side in sides:
+            for i in range(len(d_list) - 1):
+                x0, x1 = d_list[i] - cam_ahead, d_list[i + 1] - cam_ahead
+                if x0 < 0.15:
+                    continue
+                y0 = lat_list[i] + side * self.LANE_HALF
+                y1 = lat_list[i + 1] + side * self.LANE_HALF
+                quad = [g.project(x0, y0 - half_w), g.project(x0, y0 + half_w),
+                        g.project(x1, y1 + half_w), g.project(x1, y1 - half_w)]
+                if any(p is None for p in quad):
+                    continue
+                cv2.fillConvexPoly(img, np.array([[int(round(u)), int(round(v))] for u, v in quad], np.int32),
+                                   (235, 235, 235))
+        gap = self._obstacle_gap()
+        if gap is not None and 0.1 < gap < 5.0:
+            x = gap - cam_ahead
+            yl = self.obstacle_lat - self.e
+            a, b = g.project(x, yl - 0.08, 0.15), g.project(x, yl + 0.08, 0.0)
+            if a is not None and b is not None:
+                cv2.rectangle(img, (int(a[0]), int(a[1])), (int(b[0]), int(b[1])), (30, 30, 200), -1)
         return img
 
     def ultrasonic(self):

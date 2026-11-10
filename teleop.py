@@ -33,6 +33,7 @@ import time
 import cv2
 
 from ai_drive import AiSteer, track_model_spec
+from far_view import FarLine
 from assist import LaserDetector, LineFollower, center_error, draw_overlay
 from config import Config
 from controller import PID, clip
@@ -52,7 +53,7 @@ BT_CHANNEL = 22             # RFCOMM 채널 (bt_remote.py 와 같아야 함, 낮
 class Teleop(object):
     """하드웨어는 이 클래스의 제어 스레드에서만 다룹니다 (HTTP 스레드는 명령만 전달)."""
 
-    SENSORS = ('camera', 'ultrasonic', 'lidar')
+    SENSORS = ('camera', 'ultrasonic', 'lidar', 'webcam')
     # manual : 키보드/버튼으로 직접 운전
     # auto   : 가운데 기준선이 보이면 따라가고, 안 보이면 LiDAR 로 통로 가운데를 유지
     # laser  : 532nm 레이저 점이 가리키는 곳까지 가서 멈춤
@@ -68,10 +69,22 @@ class Teleop(object):
             self.lidar = LidarMonitor(hw, cfg, enabled=lidar_on)
             self.lidar.start()
         # 화면의 스위치로 켜고 끄는 센서
-        self._sensors = {'camera': True, 'ultrasonic': True, 'lidar': self.lidar is not None and lidar_on}
+        self._sensors = {'camera': True, 'ultrasonic': True, 'lidar': self.lidar is not None and lidar_on,
+                         'webcam': hw.has_webcam()}
         self._cam_fps = None
         self._t_frame = None
         self._cam_size = None
+        # 먼 거리 웹캠
+        self.far = FarLine(cfg)
+        self._web_id = -1
+        self._web_frame = None          # 분석 결과를 그린 최신 웹캠 영상
+        self._web_fid = 0
+        self._web_jpg = (-1, None)
+        self._web_fps = None
+        self._web_t = None
+        self._web_size = None
+        self._far = None                # 최근 먼 기준선 결과 (status 용)
+        self._far_t = 0.0
 
         self._lock = threading.Lock()
         self._speed = 0             # 요청 속도 -max~max (음수=후진)
@@ -152,6 +165,19 @@ class Teleop(object):
     def jpeg(self):
         with self._lock:
             return self._jpeg_id, self._jpeg
+
+    def webcam_jpeg(self):
+        """웹캠 영상 JPEG (보는 사람이 있을 때만, 같은 프레임은 한 번만 인코딩)."""
+        with self._lock:
+            fid, frame, cached = self._web_fid, self._web_frame, self._web_jpg
+        if frame is None:
+            return fid, None
+        if cached[0] != fid:
+            ok, buf = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
+            cached = (fid, buf.tobytes() if ok else None)
+            with self._lock:
+                self._web_jpg = cached
+        return cached
 
     def small_jpeg(self):
         """블루투스로 보낼 저화질 JPEG (같은 프레임은 한 번만 인코딩)."""
@@ -235,6 +261,13 @@ class Teleop(object):
                 if name == 'camera' and not on:
                     self._jpeg, self._frame = None, None
                     self._cam_fps = self._t_frame = None
+                if name == 'webcam':
+                    if not self.hw.has_webcam():
+                        on = False
+                    self.hw.webcam_enable(on)
+                    if not on:
+                        self._web_frame, self._far, self._web_fps, self._web_t = None, None, None, None
+                        self.far._lost()
                 self._sensors[name] = bool(on)
                 print('[teleop] %s %s' % (name, '켬' if on else '끔'))
             if self._status:            # 다음 제어 주기 전에도 응답에 바뀐 값이 보이도록
@@ -279,6 +312,34 @@ class Teleop(object):
             time.sleep(max(0.0, period - (time.time() - t0)))
         self.hw.stop()
 
+    def _far_step(self, now, web_on, mode):
+        """새 웹캠 프레임이 있으면 먼 기준선을 찾고 표시용 영상을 만듦. 결과(dict) 또는 None."""
+        if not web_on:
+            return None
+        wid, img = self.hw.webcam_frame()
+        if img is None:
+            return None
+        if wid != self._web_id:
+            self._web_id = wid
+            if self._web_t is not None:
+                fps = 1.0 / max(1e-3, now - self._web_t)
+                self._web_fps = fps if self._web_fps is None else 0.9 * self._web_fps + 0.1 * fps
+            self._web_t = now
+            self._web_size = '%dx%d' % (img.shape[1], img.shape[0])
+            r = self.far.process(img)
+            if r is not None:
+                self._far, self._far_t = r, now
+                text = 'FAR line  k=%+.2f  ahead %.1f-%.1fm' % (r['curvature'], r['range'][0], r['range'][1])
+            else:
+                text = 'FAR line: not found'
+            shown = self.far.draw(img, text)
+            with self._lock:
+                self._web_frame = shown
+                self._web_fid += 1
+        if self._far is not None and now - self._far_t > 0.5:  # 오래된 결과는 쓰지 않음
+            self._far = None
+        return self._far
+
     def _step(self, now):
         cfg = self.cfg
         with self._lock:
@@ -319,6 +380,7 @@ class Teleop(object):
             laser = self.laser.process(frame, now)
         if frame is not None and mode == 'ai':
             self.ai.submit(frame)               # 추론은 별도 스레드 (이 루프를 늦추지 않음)
+        far = self._far_step(now, on['webcam'], mode)
 
         # ------------------------------------------------------------ 보조 주행
         go = mode != 'manual' and speed > 0 and alive
@@ -340,6 +402,10 @@ class Teleop(object):
                     r_line = self.line.result
                     err, ff = r_line.offset, cfg.K_HEADING * r_line.heading
                     source, state = 'line', '기준선 따라가는 중'
+                    if far is not None and cfg.K_FAR_FF:   # 앞으로 올 곡선 방향을 미리 조금 더함 (기본 끔)
+                        ff += cfg.K_FAR_FF * self.far.curve_steer()
+                elif far is not None:
+                    err, source, state = self.far.pursuit_steer(), 'far', '먼 기준선의 주시점으로 가는 중 (웹캠)'
                 elif c_err is not None:
                     err, source, state = c_err, 'lidar', 'LiDAR 로 통로 가운데 유지'
                 else:
@@ -399,8 +465,16 @@ class Teleop(object):
             self._auto_steer = clip(target, self._auto_steer - cfg.STEER_RATE, self._auto_steer + cfg.STEER_RATE)
             steer = self._auto_steer if go else 0.0
 
+        # ------------------------------------------------------------ 곡선 전 감속 (웹캠이 본 먼 기준선)
+        curve_slow = ''
+        if go and mode in ('auto', 'ai') and far is not None and speed > 0:
+            k = self.far.speed_factor()
+            if k < 0.99:
+                speed = int(speed * k)
+                curve_slow = '앞 곡선 (곡률 %.2f) — %d%% 로 감속' % (far['curvature'], round(k * 100))
+
         # ------------------------------------------------------------ 1 m 감속 (LiDAR)
-        slow = ''
+        slow = curve_slow
         if speed > 0 and ld_front is not None and ld_front < cfg.SLOW_ZONE_CM:
             speed = int(speed * cfg.SLOW_ZONE_FACTOR)
             slow = '전방 %d cm — 감속, 정지 준비' % ld_front
@@ -434,6 +508,8 @@ class Teleop(object):
         if self._n_step % 2 == 0 or self._scene is None:
             self._scene = self.scene.build(steer, speed, self._dir, points if sectors is not None else [],
                                            us_front, us_rear, gear)
+            if far is not None:                 # 주행 화면에 먼 기준선 (cm)
+                self._scene['far'] = [[int(round(x * 100)), int(round(y * 100))] for x, y in far['points']]
 
         # ------------------------------------------------------------ 영상 (분석 결과 표시)
         shown = frame
@@ -488,6 +564,11 @@ class Teleop(object):
                     'walls': {'left': r(side[0]), 'right': r(side[1])},
                 },
                 'ai': self.ai.status(),
+                'webcam': {'fps': None if self._web_fps is None else round(self._web_fps, 1),
+                           'size': self._web_size} if on['webcam'] else None,
+                'webcam_available': self.hw.has_webcam(),
+                'far': None if far is None else dict((k, far[k]) for k in (
+                    'lookahead', 'heading_deg', 'curvature', 'range', 'length', 'confidence')),
                 'pid': self._pid_info if mode != 'manual' else None,
                 'scene': self._scene,
                 'battery': self._battery, 'blocked': blocked, 'override': override,
@@ -716,6 +797,7 @@ def main():
     p.add_argument('--sim-laser', type=float, metavar='M', help='시뮬레이션: M 미터 앞 바닥에 레이저 점')
     p.add_argument('--sim-walls', type=float, metavar='M', help='시뮬레이션: 좌우 M 미터에 벽 (LiDAR)')
     p.add_argument('--sim-obstacle', type=float, metavar='M', help='시뮬레이션: M 미터 앞에 장애물')
+    p.add_argument('--webcam', action='store_true', help='먼 거리 웹캠 사용 (기본은 꺼짐: 느려짐)')
     p.add_argument('--sim-ai', action='store_true',
                    help='시뮬레이션: AI 주행에 가짜 모델 사용 (OpenCV 선 검출을 느리게 돌림)')
     p.add_argument('--port', type=int, default=8080)
@@ -735,10 +817,12 @@ def main():
     args = p.parse_args()
 
     cfg = Config()
-    cfg.USE_LIDAR = not args.no_lidar_hw     # 연결은 해 두고, 모터는 스위치로 켜고 끔
+    cfg.USE_LIDAR = not args.no_lidar_hw
+    cfg.USE_WEBCAM = args.webcam or cfg.USE_WEBCAM     # 연결은 해 두고, 모터는 스위치로 켜고 끔
     if args.sim:
         from hardware import SimCar
         hw = SimCar(cfg, center_line=args.sim_line, laser_at=args.sim_laser, walls=args.sim_walls,
+                    webcam=args.webcam or cfg.USE_WEBCAM,
                     obstacle_at=args.sim_obstacle)
     else:
         from hardware import RealCar
