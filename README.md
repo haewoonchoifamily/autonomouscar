@@ -54,6 +54,10 @@ powershell -ExecutionPolicy Bypass -File deploy.ps1
   켜지면 20초 뒤 `teleop.py` 가 실행되고(crontab `@reboot`), 바탕화면이 뜨면 AutoCar 화면에
   **메인 메뉴**(기어·배터리·접속 주소)가 나옵니다 (`teleop_screen.py`, Q/ESC 로 닫기).
   핫스팟은 꺼져 있어도 NetworkManager 가 계속 다시 연결을 시도합니다.
+- **LiDAR 권한**: LiDAR 스위치가 회색이면(`/dev/ttyUSB0 에 접근할 수 없습니다`) AutoCar 에서 한 번
+  `sudo bash install_lidar_access.sh` 를 실행하세요. USB-UART 드라이버(cp210x)를 부팅 때마다 불러오도록 등록하고,
+  soda 를 dialout 그룹에 넣고, 깨진 udev 규칙을 고쳐 `/dev/ttyUSB0`(= `/dev/rplidar`)를 엽니다. 그다음 teleop 를 다시 시작.
+  PC 에서는 `ssh -t soda@<차 주소> "sudo bash ~/autocar_autonomous/install_lidar_access.sh"` 처럼 차에서 실행되게 하세요.
 - **핫스팟 자동 재연결**: AutoCar 에서 한 번 `sudo bash install_wifi_keepalive.sh` 를 실행하면 서비스
   `autocar-wifi` 가 부팅 때마다 시작되어, Wi-Fi 가 끊겨 있으면 15초마다 '해운의 S25 Edge' 를 찾아 연결합니다
   (NetworkManager 자동 연결이 멈춰 있을 때 대비). 같이 Wi-Fi 절전도 꺼서 연결이 덜 끊깁니다.
@@ -148,6 +152,20 @@ PC 브라우저에서 `http://192.168.101.101:8080` 에 접속합니다 (AutoCar
     예측이 0.5초(`AI_MAX_AGE`)보다 오래되면 멈춥니다. 시뮬레이션 시험: `python teleop.py --sim --sim-line --sim-ai`.
   - 레이저 추적: **532nm 녹색 레이저 포인터 점**을 바닥에 비추면 그 점까지 가서 멈춥니다 (점이 화면 아래 88% 에
     오거나 앞에 장애물이 25cm 안이면 도착). 다음 목표는 다시 `출발`.
+  - **깊이 카메라 Intel RealSense D455f** (USB3): 조종 화면의 '깊이 카메라' 카드에 컬러와 깊이(색: 빨강 멀리 ~ 파랑 가까이,
+    검정 = 측정 안 됨)를 나란히 보여 주고, 가운데 흰 상자 안의 가장 가까운 거리를 '앞 거리'로 표시합니다.
+    librealsense 가 없어 컬러는 OpenCV, 깊이(Z16, mm)는 `v4l2_raw.py` 로 V4L2 를 직접 읽습니다 (424x240, 약 16 fps).
+    장치는 시작할 때 자동으로 찾고(`find_realsense`), 스위치로 끌 수 있습니다 (`--no-depth` 로 아예 안 씀).
+    그림은 누군가 볼 때만 만들어 CPU 를 아낍니다. 앞 거리는 **장애물 정지(25 cm)와 1 m 감속에도** 씁니다
+    (초음파·LiDAR·깊이 카메라 중 가장 가까운 값). D455 는 약 45 cm 보다 가까우면 거리를 못 재므로, 90 cm 안에 있던 물체가
+    측정 불가로 바뀌면 '너무 가까움' 으로 보고 정지하며, 후진해서 다시 거리가 잡힐 때까지 유지합니다
+    ('장애물 정지 끄기' 로 무시 가능). 정지에 쓰지 않으려면 `config.DEPTH_STOP_USE = False`.
+  - **깊이 주행** (`depth_nav.py`): 이 모드를 고르면 **초음파·카메라·LiDAR 를 끄고 RealSense 깊이 카메라만으로**
+    장애물을 피해 주행합니다 (다른 모드로 바꾸면 센서가 원래대로 돌아옴). 깊이 영상을 3차원 점으로 바꾸고, 바닥 높이를
+    스스로 추정해 바닥에서 4~45 cm 높이의 점만 장애물로 봅니다. 앞쪽 -35°~+35° 방향마다 차 폭 통로의 여유 거리를 재서
+    여유가 길고 정면에 가까운 방향으로 조향하고(PID 대상 '깊이 주행'), 여유가 짧을수록 감속, 어느 방향도 35 cm 이상
+    비어 있지 않으면 정지합니다. 깊이 영상 위에 방향별 여유(초록·주황·빨강)와 고른 방향(흰 화살표)이 그려지고,
+    주행 화면에도 깊이 장애물 점이 나옵니다. 시뮬레이션: `python teleop.py --sim --sim-depth --sim-walls 0.5 --sim-obstacle 1.5`.
   - **먼 거리 웹캠** (`far_view.py`, USB 웹캠 `/dev/video1`, 640x480): 차 앞에서 거의 수평으로 멀리 보며
     약 0.5~4 m 앞의 가운데 기준선을 찾습니다. 가까운 곳에서 선을 잡아 바닥 좌표에서 선을 따라가므로 급한 곡선도 놓치지 않고,
     한쪽에만 다른 선이 있으면 옆 차선으로 보고 무시합니다. 자동·AI 주행에서

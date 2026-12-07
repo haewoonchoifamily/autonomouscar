@@ -157,10 +157,43 @@ class Config(object):
         'lidar': [1.2, 0.05, 0.15],
         'laser': [1.0, 0.0, 0.10],
         'ai': [1.0, 0.0, 0.10],
-        'far': [2.5, 0.0, 0.05],    # 웹캠 먼 기준선의 전방 주시점 (pure pursuit 조향이 오차)
+        'far': [2.5, 0.0, 0.05],
+        'depth': [1.0, 0.0, 0.08],  # 깊이 주행: 고른 방향(도 / DEPTH_DIR_MAX_DEG)    # 웹캠 먼 기준선의 전방 주시점 (pure pursuit 조향이 오차)
     }
     PID_I_LIMIT = 0.5           # 적분 누적 한계 (오차·초)
     PID_D_ALPHA = 0.4           # 미분 저역통과 (0~1, 작을수록 부드러움)
+
+    # ---------------- 깊이 카메라 Intel RealSense D455f (USB3). librealsense 없이 V4L2 로 직접 읽음
+    USE_DEPTH_CAM = True
+    DEPTH_W = 424               # 컬러·깊이 모두 이 크기 (CPU 부담을 줄이려고 작게)
+    DEPTH_H = 240
+    DEPTH_FPS = 15
+    DEPTH_FRONT_ROWS = (0.25, 0.62)   # 앞 거리를 잴 영역: 영상 높이 비율 (아래쪽 바닥이 들어가지 않게)
+    DEPTH_FRONT_COLS = (0.33, 0.67)   # 가로 가운데 1/3
+    DEPTH_MAX_MM = 6000         # 표시 색 범위
+    # 정지·감속에도 사용: D455 는 약 45 cm 보다 가까우면 거리를 못 잼(0) -> 가까이 있던 물체가 '안 보임' 으로
+    # 바뀌면 사라진 게 아니라 너무 가까워진 것으로 보고 정지 거리 안에 있다고 처리
+    DEPTH_STOP_USE = True
+    DEPTH_CLOSE_CM = 90         # 이보다 가까이 보이던 물체가 측정 불가로 바뀌면 '너무 가까움'
+    # '너무 가까움' 은 다시 유효한 거리가 잡힐 때까지 유지 (후진해서 멀어지거나, '장애물 정지 끄기' 로 무시)
+    DEPTH_STALE_SEC = 0.5       # 이보다 오래된 깊이 값은 정지 판단에 쓰지 않음
+    # '깊이 주행' 모드 (depth_nav.py): 초음파·카메라·LiDAR 를 끄고 깊이 카메라만으로 장애물을 피해 주행
+    DEPTH_HFOV_DEG = 87         # D455 깊이 화각 (가로·세로)
+    DEPTH_VFOV_DEG = 58
+    DEPTH_CAM_X_CM = 20         # LiDAR 중심에서 깊이 카메라까지 (앞이 +, 추정값)
+    DEPTH_CAM_HEIGHT_CM = 15    # 카메라 높이 기본값 (실제로는 바닥에서 스스로 추정)
+    DEPTH_FLOOR_MIN_M = 0.05    # 바닥 추정값이 이 범위 밖이면 무시
+    DEPTH_FLOOR_MAX_M = 0.50
+    DEPTH_OBST_MIN_CM = 4       # 바닥에서 이 높이 ~ 아래 높이의 점만 장애물
+    DEPTH_OBST_MAX_CM = 45
+    DEPTH_NAV_STRIDE = 4        # 깊이 영상을 이 간격으로 줄여서 계산 (424x240 -> 106x60)
+    DEPTH_NAV_RANGE_M = 3.0     # 이보다 먼 것은 보지 않음
+    DEPTH_NAV_MARGIN_CM = 6     # 통로 폭 = 차 폭 + 양쪽 이만큼
+    DEPTH_DIR_MAX_DEG = 35      # 고를 수 있는 방향 범위 (화각 안)
+    DEPTH_DIR_STEP_DEG = 5
+    DEPTH_TURN_PENALTY = 0.5    # 정면에서 1° 벗어날 때마다 여유 거리에서 빼는 cm (정면 선호)
+    DEPTH_CHANGE_PENALTY = 0.3  # 지난번 방향에서 1° 바뀔 때마다 빼는 cm (흔들림 방지)
+    DEPTH_NAV_STOP_CM = 35      # 고른 방향의 여유 거리가 이보다 짧으면 정지 (모든 방향이 막힘)
 
     # ---------------- 먼 거리 웹캠 (far_view.py). USB 웹캠으로 1.2~4 m 앞 기준선을 미리 봄
     USE_WEBCAM = False          # 꺼 둠: 켜면 시스템이 느려짐 (다시 쓰려면 True 또는 teleop.py --webcam)

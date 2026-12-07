@@ -20,6 +20,122 @@ def _clip(v, lo, hi):
     return max(lo, min(hi, v))
 
 
+def find_realsense():
+    """RealSense 의 (컬러 장치, 깊이 장치) 경로. 없으면 (None, None).
+    깊이 노드는 by-id 링크가 없어서, RealSense 노드마다 Z16 으로 열어 보고 되는 것을 씀."""
+    import glob
+    nodes = []
+    for d in sorted(glob.glob('/sys/class/video4linux/video*')):
+        try:
+            with open(os.path.join(d, 'name')) as f:
+                name = f.read()
+        except IOError:
+            continue
+        if 'RealSense' in name:
+            nodes.append('/dev/' + os.path.basename(d))
+    if not nodes:
+        return None, None
+    color = None
+    for link in glob.glob('/dev/v4l/by-id/*RealSense*video-index0'):
+        color = os.path.realpath(link)
+    depth = None
+    from v4l2_raw import RawCapture
+    for n in nodes:
+        if n == color:
+            continue
+        try:
+            RawCapture(n, 424, 240, 'Z16 ', nbuf=2).close()
+            depth = n
+            break
+        except Exception:
+            continue
+    return color, depth
+
+
+class DepthCam(object):
+    """RealSense 컬러(OpenCV)와 깊이(V4L2 직접, mm)를 각각의 스레드에서 읽어 최신 것만 보관."""
+
+    def __init__(self, cfg, color_dev, depth_dev):
+        import threading
+        self.cfg = cfg
+        self.color_dev, self.depth_dev = color_dev, depth_dev
+        self._lock = threading.Lock()
+        self._color = self._depth = None
+        self._id = 0
+        self._on = True
+        self._running = True
+        for fn in (self._color_loop, self._depth_loop):
+            t = threading.Thread(target=fn)
+            t.daemon = True
+            t.start()
+
+    def _color_loop(self):
+        c, cap = self.cfg, None
+        while self._running:
+            if not self._on or self.color_dev is None:
+                if cap is not None:
+                    cap.release()
+                    cap = None
+                time.sleep(0.2)
+                continue
+            if cap is None:
+                cap = cv2.VideoCapture(self.color_dev, cv2.CAP_V4L2)
+                cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'YUYV'))
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, c.DEPTH_W)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, c.DEPTH_H)
+                cap.set(cv2.CAP_PROP_FPS, c.DEPTH_FPS)
+                if not cap.isOpened():
+                    cap = None
+                    time.sleep(2.0)
+                    continue
+            ok, img = cap.read()
+            if not ok:
+                cap.release()
+                cap = None
+                time.sleep(0.5)
+                continue
+            with self._lock:
+                self._color = img
+
+    def _depth_loop(self):
+        from v4l2_raw import RawCapture
+        c, cap = self.cfg, None
+        while self._running:
+            if not self._on or self.depth_dev is None:
+                if cap is not None:
+                    cap.close()
+                    cap = None
+                time.sleep(0.2)
+                continue
+            if cap is None:
+                try:
+                    cap = RawCapture(self.depth_dev, c.DEPTH_W, c.DEPTH_H, 'Z16 ', fps=c.DEPTH_FPS)
+                except Exception as e:
+                    print('[hw] 깊이 카메라를 열 수 없습니다: %s' % e)
+                    time.sleep(3.0)
+                    continue
+            z = cap.read()
+            if z is None:
+                continue
+            with self._lock:
+                self._depth = z
+                self._id += 1
+
+    def enable(self, on):
+        self._on = bool(on)
+        if not on:
+            with self._lock:
+                self._color = self._depth = None
+
+    def latest(self):
+        """(깊이 프레임 번호, 컬러 BGR 또는 None, 깊이 mm uint16 또는 None)"""
+        with self._lock:
+            return self._id, self._color, self._depth
+
+    def close(self):
+        self._running = False
+
+
 class Webcam(object):
     """USB 웹캠을 별도 스레드에서 계속 읽어 최신 프레임만 보관 (먼 거리 주행용)."""
 
@@ -104,6 +220,16 @@ class RealCar(object):
                 except Exception as e:      # LiDAR 는 옵션 부품
                     print('[hw] LiDAR 를 사용할 수 없습니다 -> 초음파만 사용: %s' % e)
         self._lamp = None
+        self.depthcam = None
+        if getattr(cfg, 'USE_DEPTH_CAM', False):
+            try:
+                color, depth = find_realsense()
+            except Exception as e:
+                color = depth = None
+                print('[hw] RealSense 확인 실패: %s' % e)
+            if color or depth:
+                self.depthcam = DepthCam(cfg, color, depth)
+                print('[hw] 깊이 카메라 RealSense: 컬러 %s, 깊이 %s' % (color, depth))
         self.webcam = None
         if getattr(cfg, 'USE_WEBCAM', False) and os.path.exists(cfg.WEBCAM_DEV):
             self.webcam = Webcam(cfg)
@@ -117,6 +243,16 @@ class RealCar(object):
 
     def has_webcam(self):
         return self.webcam is not None
+
+    def has_depthcam(self):
+        return self.depthcam is not None
+
+    def depthcam_enable(self, on):
+        if self.depthcam is not None:
+            self.depthcam.enable(on)
+
+    def depthcam_frame(self):
+        return self.depthcam.latest() if self.depthcam is not None else (0, None, None)
 
     def webcam_enable(self, on):
         if self.webcam is not None:
@@ -208,6 +344,8 @@ class RealCar(object):
                 self.lidar.stopMotor()
             if self.webcam is not None:
                 self.webcam.close()
+            if self.depthcam is not None:
+                self.depthcam.close()
 
 
 class SimCar(object):
@@ -225,7 +363,7 @@ class SimCar(object):
     SPEED_SCALE = 0.012         # speed 1 당 m/s
 
     def __init__(self, cfg, obstacle_at=None, seed=0, center_line=False, laser_at=None, walls=None,
-                 webcam=True):
+                 webcam=True, depth=False):
         self.cfg = cfg
         self.center_line = center_line  # 차선 가운데에 기준선을 그림
         self.laser_at = laser_at        # 이 주행거리(m) 지점 바닥에 녹색 레이저 점
@@ -244,6 +382,11 @@ class SimCar(object):
         self.max_abs_e = 0.0
         self.min_obstacle_gap = float('inf')
         self.collided = False
+        self.depth = depth              # 깊이 카메라도 흉내 냄 (바닥·벽·장애물을 광선 추적)
+        self._dep_id = 0
+        self._dep_t = 0.0
+        self._dep_img = None
+        self._dep_on = True
         self.webcam = webcam            # 먼 거리 웹캠 영상도 그림 (WEBCAM_* 설치값으로 원근 투영)
         self._web_on = True
         self._web_id = 0
@@ -328,6 +471,64 @@ class SimCar(object):
                 cv2.circle(img, (x, y), 4, (60, 255, 60), -1)       # 녹색 점 + 포화된 흰 중심
                 cv2.circle(img, (x, y), 1, (255, 255, 255), -1)
         return img
+
+    # ---------------------------------------------------------------- 깊이 카메라 (시뮬레이션, --sim-depth)
+    def has_depthcam(self):
+        return bool(self.depth)
+
+    def depthcam_enable(self, on):
+        self._dep_on = bool(on)
+
+    def depthcam_frame(self):
+        if not self.depth or not self._dep_on:
+            return self._dep_id, None, None
+        now = time.time()
+        if now - self._dep_t >= 1.0 / 15:
+            self._dep_t = now
+            self._dep_id += 1
+            self._dep_img = self._render_depth()
+        return self._dep_id, None, self._dep_img
+
+    def _render_depth(self):
+        """바닥·좌우 벽·장애물 상자까지의 깊이(mm)를 광선 추적 (도로는 가까이에서 직선으로 근사)."""
+        self._step()
+        c = self.cfg
+        W, H = c.DEPTH_W, c.DEPTH_H
+        if getattr(self, '_dep_ab', None) is None:
+            fx = (W / 2.0) / math.tan(math.radians(c.DEPTH_HFOV_DEG) / 2.0)
+            fy = (H / 2.0) / math.tan(math.radians(c.DEPTH_VFOV_DEG) / 2.0)
+            vs, us = np.mgrid[0:H, 0:W]
+            self._dep_ab = ((us - W / 2.0) / fx, (vs - H / 2.0) / fy)
+        a, b = self._dep_ab
+        h = c.DEPTH_CAM_HEIGHT_CM / 100.0
+        cam_x = (c.DEPTH_CAM_X_CM - c.LIDAR_OFFSET_CM) / 100.0      # 앞 범퍼(s) 기준
+        sp, cp = math.sin(self.psi), math.cos(self.psi)
+        dX, dY = cp - a * sp, sp + a * cp                           # z=1 당 도로 방향 이동
+        t = np.full(a.shape, np.inf)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            tf = np.where(b > 1e-4, h / b, np.inf)                  # 바닥
+            t = np.minimum(t, tf)
+            if self.walls:
+                for side in (-1, 1):
+                    tw = (side * self.walls - self.e) / dY
+                    zup = h - b * tw
+                    tw = np.where((tw > 0) & (zup >= 0) & (zup <= 0.30), tw, np.inf)
+                    t = np.minimum(t, tw)
+            gap = self._obstacle_gap() if self.obstacle_at is not None else None
+            if self.obstacle_at is not None:
+                gx = self.obstacle_at - self.s - cam_x
+                lo = np.array([gx, self.obstacle_lat - 0.08 - self.e, 0.0])
+                hi = np.array([gx + 0.10, self.obstacle_lat + 0.08 - self.e, 0.15])
+                t0 = np.zeros(a.shape)
+                t1 = np.full(a.shape, np.inf)
+                for d, o, l, u in ((dX, 0.0, lo[0], hi[0]), (dY, 0.0, lo[1], hi[1]), (-b, h, lo[2], hi[2])):
+                    ta, tb = (l - o) / d, (u - o) / d
+                    t0 = np.maximum(t0, np.minimum(ta, tb))
+                    t1 = np.minimum(t1, np.maximum(ta, tb))
+                tb_ = np.where((t1 >= t0) & (t1 > 0), t0, np.inf)
+                t = np.minimum(t, tb_)
+        z = np.where((t > 0.45) & (t < 8.0), t * 1000.0, 0)       # D455: 45 cm 보다 가까우면 측정 불가
+        return z.astype(np.uint16)
 
     # ---------------------------------------------------------------- 먼 거리 웹캠 (시뮬레이션)
     def has_webcam(self):

@@ -31,8 +31,10 @@ import threading
 import time
 
 import cv2
+import numpy as np
 
 from ai_drive import AiSteer, track_model_spec
+from depth_nav import DepthNav
 from far_view import FarLine
 from assist import LaserDetector, LineFollower, center_error, draw_overlay
 from config import Config
@@ -53,12 +55,14 @@ BT_CHANNEL = 22             # RFCOMM 채널 (bt_remote.py 와 같아야 함, 낮
 class Teleop(object):
     """하드웨어는 이 클래스의 제어 스레드에서만 다룹니다 (HTTP 스레드는 명령만 전달)."""
 
-    SENSORS = ('camera', 'ultrasonic', 'lidar', 'webcam')
+    SENSORS = ('camera', 'ultrasonic', 'lidar', 'webcam', 'depth')
     # manual : 키보드/버튼으로 직접 운전
     # auto   : 가운데 기준선이 보이면 따라가고, 안 보이면 LiDAR 로 통로 가운데를 유지
     # laser  : 532nm 레이저 점이 가리키는 곳까지 가서 멈춤
     # ai     : 학습한 트랙 모델(Track_Model.h5)이 영상에서 조향을 예측 (일반 '자동 주행' 은 규칙 기반 OpenCV)
-    MODES = ('manual', 'auto', 'laser', 'ai')
+    # depth  : 초음파·카메라·LiDAR 를 끄고 깊이 카메라(RealSense)만으로 장애물을 피해 주행
+    MODES = ('manual', 'auto', 'laser', 'ai', 'depth')
+    DEPTH_MODE_OFF = ('camera', 'ultrasonic', 'lidar')    # 깊이 주행에서 끄는 센서
 
     def __init__(self, hw, cfg, max_speed, lidar_on=False, ai=None):
         self.hw = hw
@@ -70,7 +74,7 @@ class Teleop(object):
             self.lidar.start()
         # 화면의 스위치로 켜고 끄는 센서
         self._sensors = {'camera': True, 'ultrasonic': True, 'lidar': self.lidar is not None and lidar_on,
-                         'webcam': hw.has_webcam()}
+                         'webcam': hw.has_webcam(), 'depth': hw.has_depthcam()}
         self._cam_fps = None
         self._t_frame = None
         self._cam_size = None
@@ -83,6 +87,22 @@ class Teleop(object):
         self._web_fps = None
         self._web_t = None
         self._web_size = None
+        # 깊이 카메라 (RealSense)
+        self._dep_id = -1
+        self._dep_frame = None          # 컬러 | 깊이 색 그림을 나란히 붙인 영상
+        self._dep_fid = 0
+        self._dep_jpg = (-1, None)
+        self._dep_fps = None
+        self._dep_t = None
+        self._dep_front = None          # 앞 가운데 영역의 가까운 거리 (cm)
+        self._dep_view_t = 0.0          # 누군가 깊이 영상을 마지막으로 본 시각 (안 보면 그림을 만들지 않음)
+        self.dnav = DepthNav(cfg)
+        self._dnav = None               # 최근 깊이 주행 결과
+        self._dnav_t = 0.0
+        self._saved_sensors = None      # 깊이 주행에 들어가기 전 센서 상태 (나올 때 되돌림)
+        self._dep_front_t = 0.0         # 앞 거리를 마지막으로 잰 시각
+        self._dep_close_t = None        # 가까운 물체가 측정 불가로 바뀐 시각 (너무 가까움으로 판단 중)
+        self._dep_last_valid = None     # 마지막으로 잰 유효한 앞 거리 (cm)
         self._far = None                # 최근 먼 기준선 결과 (status 용)
         self._far_t = 0.0
 
@@ -155,16 +175,49 @@ class Teleop(object):
             self._speed = int(clip(speed, -self.max_speed, self.max_speed))
             self._steer = clip(steer, -1.0, 1.0)
             self._override = override
+            prev_mode = self._mode
             self._mode = mode if mode in self.MODES else 'manual'
             self._overlay = bool(overlay)
             self._last_cmd = now
-        if self._mode == 'ai':
+            new_mode = self._mode
+        if new_mode == 'ai':
             self.ai.request()                   # 처음이면 모델을 백그라운드에서 불러오기 시작
+        if new_mode != prev_mode and 'depth' in (new_mode, prev_mode):
+            self._switch_depth_mode(new_mode == 'depth')
         return True
+
+    def _switch_depth_mode(self, entering):
+        """깊이 주행: 들어갈 때 초음파·카메라·LiDAR 를 끄고 깊이 카메라를 켬, 나올 때 원래대로."""
+        if entering:
+            with self._lock:
+                self._saved_sensors = dict((k, self._sensors[k]) for k in self.DEPTH_MODE_OFF)
+            changes = dict((k, False) for k in self.DEPTH_MODE_OFF)
+            changes['depth'] = True
+            self.dnav.theta = 0.0
+            print('[teleop] 깊이 주행: 초음파·카메라·LiDAR 끔, 깊이 카메라만 사용')
+        else:
+            changes = self._saved_sensors or {}
+            self._saved_sensors = None
+            print('[teleop] 깊이 주행 끝: 센서 원래대로')
+        self.set_sensors(changes)
 
     def jpeg(self):
         with self._lock:
             return self._jpeg_id, self._jpeg
+
+    def depth_jpeg(self):
+        """깊이 카메라 영상 JPEG (보는 사람이 있을 때만, 같은 프레임은 한 번만 인코딩)."""
+        self._dep_view_t = time.time()
+        with self._lock:
+            fid, frame, cached = self._dep_fid, self._dep_frame, self._dep_jpg
+        if frame is None:
+            return fid, None
+        if cached[0] != fid:
+            ok, buf = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
+            cached = (fid, buf.tobytes() if ok else None)
+            with self._lock:
+                self._dep_jpg = cached
+        return cached
 
     def webcam_jpeg(self):
         """웹캠 영상 JPEG (보는 사람이 있을 때만, 같은 프레임은 한 번만 인코딩)."""
@@ -261,6 +314,12 @@ class Teleop(object):
                 if name == 'camera' and not on:
                     self._jpeg, self._frame = None, None
                     self._cam_fps = self._t_frame = None
+                if name == 'depth':
+                    if not self.hw.has_depthcam():
+                        on = False
+                    self.hw.depthcam_enable(on)
+                    if not on:
+                        self._dep_frame, self._dep_front, self._dep_fps, self._dep_t = None, None, None, None
                 if name == 'webcam':
                     if not self.hw.has_webcam():
                         on = False
@@ -273,7 +332,8 @@ class Teleop(object):
             if self._status:            # 다음 제어 주기 전에도 응답에 바뀐 값이 보이도록
                 s = self._sensors
                 self._status['sensors'] = dict(s)
-                self._status['guard'] = {'front': s['ultrasonic'] or s['lidar'], 'rear': s['ultrasonic'] or s['lidar']}
+                self._status['guard'] = {'front': s['ultrasonic'] or s['lidar'] or (s['depth'] and self.cfg.DEPTH_STOP_USE),
+                                         'rear': s['ultrasonic'] or s['lidar']}
 
     def lidar_view(self):
         """LiDAR 화면용: 점 [(각도°, cm)], 섹터 거리, 초당 스캔 수"""
@@ -311,6 +371,67 @@ class Teleop(object):
             self._loop_ms = ms if self._loop_ms is None else 0.9 * self._loop_ms + 0.1 * ms
             time.sleep(max(0.0, period - (time.time() - t0)))
         self.hw.stop()
+
+    def _depth_step(self, now, dep_on, mode='manual'):
+        """새 깊이 프레임이 있으면 앞 거리를 재고, 컬러와 깊이 색 그림을 나란히 붙인 표시 영상을 만듦.
+        깊이 주행 모드면 장애물 회피 방향도 계산."""
+        if not dep_on:
+            self._dnav = None
+            return
+        did, color, depth = self.hw.depthcam_frame()
+        if depth is None or did == self._dep_id:
+            return
+        c = self.cfg
+        self._dep_id = did
+        if self._dep_t is not None:
+            fps = 1.0 / max(1e-3, now - self._dep_t)
+            self._dep_fps = fps if self._dep_fps is None else 0.9 * self._dep_fps + 0.1 * fps
+        self._dep_t = now
+        H, W = depth.shape
+        r0, r1 = int(c.DEPTH_FRONT_ROWS[0] * H), int(c.DEPTH_FRONT_ROWS[1] * H)
+        c0, c1 = int(c.DEPTH_FRONT_COLS[0] * W), int(c.DEPTH_FRONT_COLS[1] * W)
+        roi = depth[r0:r1, c0:c1]
+        v = roi[(roi > 0) & (roi < 65535)]
+        # 잡음에 흔들리지 않게 가까운 쪽 5% 값을 앞 거리로
+        measured = None if v.size < 50 else float(np.percentile(v, 5)) / 10.0
+        if measured is not None:
+            self._dep_front, self._dep_last_valid, self._dep_close_t = measured, measured, None
+        else:
+            # 측정 불가: 방금까지 가까이 있었으면 '너무 가까움' (최소 측정 거리 안으로 들어옴)
+            if self._dep_last_valid is not None and self._dep_last_valid < c.DEPTH_CLOSE_CM and self._dep_close_t is None:
+                self._dep_close_t = now
+            self._dep_front = None
+        self._dep_front_t = now
+        if mode == 'depth':
+            self._dnav, self._dnav_t = self.dnav.process(depth), now
+        else:
+            self._dnav = None
+        if now - self._dep_view_t > 2.0:        # 보는 사람이 없으면 거리만 재고 그림은 생략 (CPU 절약)
+            return
+        vis = cv2.applyColorMap(cv2.convertScaleAbs(depth, alpha=255.0 / c.DEPTH_MAX_MM), cv2.COLORMAP_JET)
+        vis[(depth == 0) | (depth == 65535)] = 0
+        cv2.rectangle(vis, (c0, r0), (c1, r1), (255, 255, 255), 1)
+        if mode == 'depth' and self._dnav is not None:
+            self.dnav.draw(vis)
+        txt = 'front %s' % ('-' if self._dep_front is None else '%d cm' % self._dep_front)
+        cv2.putText(vis, txt, (6, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 3, cv2.LINE_AA)
+        cv2.putText(vis, txt, (6, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1, cv2.LINE_AA)
+        if color is not None and color.shape[:2] == depth.shape[:2]:
+            shown = np.hstack([color, vis])
+        else:
+            shown = vis
+        with self._lock:
+            self._dep_frame = shown
+            self._dep_fid += 1
+
+    def _depth_stop_front(self, now):
+        """정지·감속에 쓸 깊이 카메라 앞 거리 (cm) 또는 None. 너무 가까워 못 재면 정지 거리 안으로 봄."""
+        c = self.cfg
+        if not c.DEPTH_STOP_USE or now - self._dep_front_t > c.DEPTH_STALE_SEC:
+            return None
+        if self._dep_close_t is not None:
+            return max(0.0, c.STOP_DIST - 1.0)
+        return self._dep_front
 
     def _far_step(self, now, web_on, mode):
         """새 웹캠 프레임이 있으면 먼 기준선을 찾고 표시용 영상을 만듦. 결과(dict) 또는 None."""
@@ -381,6 +502,9 @@ class Teleop(object):
         if frame is not None and mode == 'ai':
             self.ai.submit(frame)               # 추론은 별도 스레드 (이 루프를 늦추지 않음)
         far = self._far_step(now, on['webcam'], mode)
+        self._depth_step(now, on['depth'], mode)
+        dep_front = self._depth_stop_front(now) if on['depth'] else None
+        front = _min(front, dep_front)          # 정지 판단: 초음파·LiDAR·깊이 카메라 중 가까운 값
 
         # ------------------------------------------------------------ 보조 주행
         go = mode != 'manual' and speed > 0 and alive
@@ -411,6 +535,20 @@ class Teleop(object):
                 else:
                     source = 'none'
                     state = '기준선·벽 없음 — 직진' if (frame is not None or lidar_on) else '카메라·LiDAR 꺼짐 — 직진'
+            elif mode == 'depth':
+                source = 'depth'
+                dn = self._dnav if (self._dnav is not None and now - self._dnav_t < cfg.DEPTH_STALE_SEC) else None
+                if not on['depth']:
+                    speed, state = 0, '깊이 카메라가 꺼져 있음'
+                elif dn is None:
+                    speed, state = 0, '깊이 영상 기다리는 중'
+                elif dn['blocked']:
+                    speed, state = 0, '모든 방향 막힘 (%d cm) — 정지' % dn['clear']
+                else:
+                    err = self.dnav.steer_error()
+                    speed = int(speed * self.dnav.speed_factor())
+                    way = '정면' if abs(dn['theta']) < 3 else ('오른쪽 %d°' % dn['theta'] if dn['theta'] > 0 else '왼쪽 %d°' % -dn['theta'])
+                    state = '깊이로 장애물 피하는 중 — %s, 여유 %d cm' % (way, dn['clear'])
             elif mode == 'ai':
                 source = 'ai'
                 ai_state = self.ai.state()
@@ -475,9 +613,10 @@ class Teleop(object):
 
         # ------------------------------------------------------------ 1 m 감속 (LiDAR)
         slow = curve_slow
-        if speed > 0 and ld_front is not None and ld_front < cfg.SLOW_ZONE_CM:
+        zone_front = _min(ld_front, dep_front)  # 1 m 감속: LiDAR·깊이 카메라
+        if speed > 0 and zone_front is not None and zone_front < cfg.SLOW_ZONE_CM:
             speed = int(speed * cfg.SLOW_ZONE_FACTOR)
-            slow = '전방 %d cm — 감속, 정지 준비' % ld_front
+            slow = '전방 %d cm — 감속, 정지 준비' % zone_front
         elif speed < 0 and ld_rear is not None and ld_rear < cfg.SLOW_ZONE_CM:
             speed = int(speed * cfg.SLOW_ZONE_FACTOR)
             slow = '후방 %d cm — 감속, 정지 준비' % ld_rear
@@ -506,7 +645,8 @@ class Teleop(object):
             self._dir = 1 if want > 0 else -1
         self._n_step += 1
         if self._n_step % 2 == 0 or self._scene is None:
-            self._scene = self.scene.build(steer, speed, self._dir, points if sectors is not None else [],
+            scene_pts = points if sectors is not None else (self.dnav.scene_points() if self._dnav is not None else [])
+            self._scene = self.scene.build(steer, speed, self._dir, scene_pts,
                                            us_front, us_rear, gear)
             if far is not None:                 # 주행 화면에 먼 기준선 (cm)
                 self._scene['far'] = [[int(round(x * 100)), int(round(y * 100))] for x, y in far['points']]
@@ -514,10 +654,10 @@ class Teleop(object):
         # ------------------------------------------------------------ 영상 (분석 결과 표시)
         shown = frame
         if frame is not None and (mode != 'manual' or overlay):
-            label = {'manual': 'MANUAL', 'auto': 'AUTO', 'laser': 'LASER', 'ai': 'AI'}[mode]
+            label = {'manual': 'MANUAL', 'auto': 'AUTO', 'laser': 'LASER', 'ai': 'AI', 'depth': 'DEPTH'}[mode]
             if mode != 'manual':
                 label += ' ' + {'line': 'line', 'lidar': 'lidar-center', 'laser': 'target',
-                                'ai': 'model', 'none': 'straight'}.get(source, '')
+                                'ai': 'model', 'depth': 'avoid', 'none': 'straight'}.get(source, '')
                 if not go:
                     label += ' (ready)'
             if slow:
@@ -545,7 +685,8 @@ class Teleop(object):
                            'size': self._cam_size} if on['camera'] else None,
                 'ultra': {'front': r(us_front), 'rear': r(us_rear)} if on['ultrasonic'] else None,
                 # 장애물 정지에 쓸 센서가 켜져 있는지 (전방: 초음파 또는 LiDAR, 후방: 초음파 또는 LiDAR)
-                'guard': {'front': on['ultrasonic'] or on['lidar'], 'rear': on['ultrasonic'] or on['lidar']},
+                'guard': {'front': on['ultrasonic'] or on['lidar'] or (on['depth'] and cfg.DEPTH_STOP_USE),
+                          'rear': on['ultrasonic'] or on['lidar']},
                 'limits': {'stop': cfg.STOP_DIST, 'slow': cfg.SLOW_DIST, 'zone': cfg.SLOW_ZONE_CM,
                            'rear': cfg.REAR_MIN_DIST, 'max': cfg.ULTRA_MAX},
                 'speed': speed, 'steer': round(steer, 2), 'connected': alive,
@@ -567,6 +708,13 @@ class Teleop(object):
                 'webcam': {'fps': None if self._web_fps is None else round(self._web_fps, 1),
                            'size': self._web_size} if on['webcam'] else None,
                 'webcam_available': self.hw.has_webcam(),
+                'depth': {'fps': None if self._dep_fps is None else round(self._dep_fps, 1),
+                          'front': None if self._dep_front is None else int(round(self._dep_front)),
+                          'too_close': self._dep_close_t is not None, 'stop_use': cfg.DEPTH_STOP_USE}
+                         if on['depth'] else None,
+                'depth_available': self.hw.has_depthcam(),
+                'dnav': None if self._dnav is None else dict((k, self._dnav[k]) for k in (
+                    'theta', 'clear', 'front', 'blocked', 'floor_cm', 'n_obst')),
                 'far': None if far is None else dict((k, far[k]) for k in (
                     'lookahead', 'heading_deg', 'curvature', 'range', 'length', 'confidence')),
                 'pid': self._pid_info if mode != 'manual' else None,
@@ -798,6 +946,8 @@ def main():
     p.add_argument('--sim-walls', type=float, metavar='M', help='시뮬레이션: 좌우 M 미터에 벽 (LiDAR)')
     p.add_argument('--sim-obstacle', type=float, metavar='M', help='시뮬레이션: M 미터 앞에 장애물')
     p.add_argument('--webcam', action='store_true', help='먼 거리 웹캠 사용 (기본은 꺼짐: 느려짐)')
+    p.add_argument('--no-depth', action='store_true', help='깊이 카메라(RealSense)를 쓰지 않음')
+    p.add_argument('--sim-depth', action='store_true', help='시뮬레이션: 깊이 카메라 흉내 (바닥·벽·장애물)')
     p.add_argument('--sim-ai', action='store_true',
                    help='시뮬레이션: AI 주행에 가짜 모델 사용 (OpenCV 선 검출을 느리게 돌림)')
     p.add_argument('--port', type=int, default=8080)
@@ -818,11 +968,12 @@ def main():
 
     cfg = Config()
     cfg.USE_LIDAR = not args.no_lidar_hw
-    cfg.USE_WEBCAM = args.webcam or cfg.USE_WEBCAM     # 연결은 해 두고, 모터는 스위치로 켜고 끔
+    cfg.USE_WEBCAM = args.webcam or cfg.USE_WEBCAM
+    cfg.USE_DEPTH_CAM = cfg.USE_DEPTH_CAM and not args.no_depth     # 연결은 해 두고, 모터는 스위치로 켜고 끔
     if args.sim:
         from hardware import SimCar
         hw = SimCar(cfg, center_line=args.sim_line, laser_at=args.sim_laser, walls=args.sim_walls,
-                    webcam=args.webcam or cfg.USE_WEBCAM,
+                    webcam=args.webcam or cfg.USE_WEBCAM, depth=args.sim_depth,
                     obstacle_at=args.sim_obstacle)
     else:
         from hardware import RealCar

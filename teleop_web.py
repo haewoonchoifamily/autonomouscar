@@ -17,6 +17,7 @@ make_handler(link) 의 link 는 다음 메서드가 있어야 합니다.
   /sensors     ?camera=0|1&ultrasonic=0|1&lidar=0|1 -> 상태 JSON
   /lidar       LiDAR 점 JSON
   /stream2     먼 거리 웹캠 MJPEG (먼 기준선 분석 표시)
+  /stream3     깊이 카메라 MJPEG (컬러 | 깊이 색 그림)
   /pid         ?source=line|lidar|laser|ai&kp=&ki=&kd=   조향 PID 게인 보기·바꾸기
   /gear        ?set=P|D   주차/주행 (P 에서는 어떤 명령도 차를 움직이지 않음)
   /shutdown    ?confirm=1 AutoCar 전원 끄기
@@ -94,7 +95,7 @@ def make_handler(link):
                     self.send_error(404)
                     return
                 link.set_sensors(dict((k, q[k][0] == '1')
-                                      for k in ('camera', 'ultrasonic', 'lidar', 'webcam') if k in q))
+                                      for k in ('camera', 'ultrasonic', 'lidar', 'webcam', 'depth') if k in q))
                 self._json(link.status())
             elif url.path == '/status':         # 읽기 전용 (조종권에 영향 없음)
                 self._json(link.status())
@@ -129,6 +130,11 @@ def make_handler(link):
                 self._json(link.lidar_view())
             elif url.path == '/stream':
                 self._stream(link.jpeg)
+            elif url.path == '/stream3':
+                if not hasattr(link, 'depth_jpeg'):
+                    self.send_error(404)
+                    return
+                self._stream(link.depth_jpeg, period=0.05)
             elif url.path == '/stream2':
                 if not hasattr(link, 'webcam_jpeg'):
                     self.send_error(404)
@@ -190,6 +196,7 @@ PAGE = r"""<!doctype html>
                         background:transparent; border-radius:0; cursor:default; pointer-events:none; }
   canvas#view3d { aspect-ratio:16/9; cursor:default; }
   .cam.webcam { aspect-ratio:4/3; width:min(100%, 60vh); }
+  .cam.depcam { aspect-ratio:848/240; width:100%; }
   .legend { display:flex; flex-wrap:wrap; gap:4px 12px; margin-top:8px; color:var(--dim); font-size:12px; }
   .legend i { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:4px; vertical-align:-1px; }
   .pidbox { margin-top:12px; border-top:1px solid var(--line); padding-top:10px; }
@@ -248,12 +255,11 @@ PAGE = r"""<!doctype html>
   .row { display:flex; justify-content:space-between; align-items:center; gap:8px; }
   .keys { color:var(--dim); font-size:12px; margin-top:12px; line-height:1.6; }
   kbd { background:var(--bg); border:1px solid var(--line); border-radius:4px; padding:0 5px; }
-  .modes { display:grid; grid-template-columns:repeat(4,1fr); gap:6px; margin-top:12px; }
+  .modes { display:grid; grid-template-columns:repeat(auto-fit,minmax(72px,1fr)); gap:6px; margin-top:12px; }
   .modes button { height:38px; border:1px solid var(--line); border-radius:8px; background:var(--bg);
                   color:var(--text); font:600 13px system-ui, "Malgun Gothic", sans-serif; cursor:pointer; }
   .modes button.on { background:var(--accent); border-color:var(--accent); }
   .modes button:disabled { opacity:.4; cursor:not-allowed; }
-  @media (max-width:420px) { .modes { grid-template-columns:repeat(2,1fr); } }
   .gobtn { display:none; width:100%; height:64px; margin-top:12px; border:0; border-radius:10px; cursor:pointer;
            background:var(--ok); color:#06210d; font:700 18px system-ui, "Malgun Gothic", sans-serif; }
   .gobtn.running { background:var(--stop); color:#fff; }
@@ -312,6 +318,19 @@ PAGE = r"""<!doctype html>
         <div class="notice" id="notice"></div>
         <div class="alert" id="alert"></div>
       </div>
+    </section>
+
+    <section class="card sensor-ui" id="depCard">
+      <div class="head">
+        <h2>깊이 카메라 (RealSense)</h2>
+        <label class="switch" title="깊이 카메라 켜기/끄기"><input type="checkbox" data-sensor="depth" checked><span></span></label>
+        <div class="info" id="depInfo"></div>
+      </div>
+      <div class="cam depcam">
+        <img id="dep" alt="깊이 카메라: 컬러와 깊이">
+        <div class="offmask" id="depOff">깊이 카메라 꺼짐</div>
+      </div>
+      <div class="muted" style="margin-top:8px">왼쪽 컬러 · 오른쪽 깊이 (빨강 = 멀리, 파랑 = 가까이, 검정 = 측정 안 됨). 흰 상자 안에서 가장 가까운 거리를 앞 거리로 표시하고, 장애물 정지·1 m 감속에도 씁니다 (약 45 cm 보다 가까우면 못 재서 그때는 바로 정지).</div>
     </section>
 
     <section class="card sensor-ui" id="webCard">
@@ -394,6 +413,7 @@ PAGE = r"""<!doctype html>
       <button data-mode="auto" title="규칙 기반: OpenCV 기준선 + LiDAR 가운데 유지">자동(일반)</button>
       <button data-mode="ai" id="aiBtn" title="학습한 트랙 모델(Track_Model.h5)이 조향을 예측">AI 주행</button>
       <button data-mode="laser">레이저 추적</button>
+      <button data-mode="depth" id="depthBtn" title="초음파·카메라·LiDAR 를 끄고 RealSense 깊이 카메라만으로 장애물을 피해 주행">깊이 주행</button>
     </div>
     <div class="inputs" id="inputs">
       <span class="muted">조작</span>
@@ -433,6 +453,7 @@ PAGE = r"""<!doctype html>
           <option value="line">카메라 기준선</option><option value="lidar">LiDAR 가운데</option>
           <option value="laser">레이저 점</option><option value="ai">AI 모델</option>
           <option value="far" id="pidFarOpt" hidden>웹캠 먼 기준선</option>
+          <option value="depth">깊이 주행</option>
         </select></div>
       <div class="pidgrid">
         <label>Kp<input type="number" id="pidKp" step="0.05" min="0" max="10"></label>
@@ -701,6 +722,11 @@ function show(s) {
     if (a.line) parts.push(`기준선 ${a.line.found ? '찾음' : '없음'} (신뢰도 ${a.line.confidence})`);
     if (a.walls && (a.walls.left != null || a.walls.right != null))
       parts.push(`벽 좌 ${fmt(a.walls.left)} / 우 ${fmt(a.walls.right)} cm`);
+    if (mode === 'depth' && s.dnav) {
+      const d = s.dnav;
+      parts.push(`깊이: 고른 방향 ${d.theta >= 0 ? '+' : ''}${d.theta}° · 여유 ${d.clear} cm · 정면 ${d.front} cm · 장애물 점 ${d.n_obst} · 카메라 높이 ${d.floor_cm == null ? '-' : d.floor_cm + ' cm'}`);
+      parts.push('초음파·카메라·LiDAR 꺼짐 (다른 모드로 바꾸면 원래대로)');
+    }
     if (mode === 'ai' && s.ai) {
       const ai = s.ai;
       const st = {missing: '모델 없음', idle: '대기', loading: '불러오는 중', ready: '준비됨', error: '오류'}[ai.state] || ai.state;
@@ -724,6 +750,18 @@ function show(s) {
   });
   const ldSwitch = document.querySelector('input[data-sensor=lidar]');
   ldSwitch.disabled = !s.lidar_available;
+
+  $('depthBtn').disabled = !s.depth_available;
+  // 깊이 카메라 (켜져 있을 때만 영상을 받음)
+  document.querySelector('input[data-sensor=depth]').disabled = !s.depth_available;
+  $('depCard').style.display = s.depth_available ? '' : 'none';
+  const depOn = !!s.sensors.depth;
+  $('depOff').style.display = depOn ? 'none' : 'flex';
+  if (depOn && !$('dep').getAttribute('src')) $('dep').src = '/stream3';
+  if (!depOn && $('dep').getAttribute('src')) $('dep').removeAttribute('src');
+  $('depInfo').textContent = !s.depth ? '꺼짐' : `${s.depth.fps == null ? '-' : s.depth.fps} fps · 앞 ` +
+    (s.depth.too_close ? '너무 가까움 (정지)' : s.depth.front == null ? '-' : s.depth.front + ' cm') +
+    (s.depth.stop_use ? ' · 정지에 사용' : '');
 
   // 먼 거리 웹캠 (켜져 있을 때만 영상을 받음)
   const webSw = document.querySelector('input[data-sensor=webcam]');
@@ -775,7 +813,7 @@ function offline() { $('conn').textContent = '연결 끊김'; $('conn').style.co
 
 // ------------------------------------------------------------------ 조향 PID 게인
 let pidGains = {};
-const PID_NAME = {line: '기준선', lidar: 'LiDAR 가운데', laser: '레이저', ai: 'AI', far: '웹캠 먼 기준선'};
+const PID_NAME = {line: '기준선', lidar: 'LiDAR 가운데', laser: '레이저', ai: 'AI', far: '웹캠 먼 기준선', depth: '깊이 주행'};
 function showPidInputs() {
   const g = pidGains[$('pidSrc').value];
   if (!g) return;
